@@ -37,6 +37,75 @@ func orDefault(v, fallback string) string {
 	return fallback
 }
 
+const (
+	sessionTabQA        = ""
+	sessionTabTools     = "tools"
+	sessionTabSubagents = "subagents"
+	sessionTabRecalls   = "recalls"
+	sessionTabDocReads  = "doc_reads"
+
+	sessionRecallInfoTooltip = "会话开始时，Hook 会根据首条提问自动匹配并注入相关记忆（默认最多 5 条）；会话中 Agent 主动检索的记忆也会记录在此。"
+)
+
+func setSessionExtraTab(s *pane, item Item, tab string) {
+	if s == nil {
+		return
+	}
+	s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = false, false, 0
+	if tab == sessionTabRecalls || tab == sessionTabDocReads {
+		s.SessionTab = tab
+		s.SessionTabKey = item.Key()
+	} else {
+		s.SessionTab, s.SessionTabKey = "", ""
+	}
+}
+
+func resetSessionTabs(s *pane) {
+	if s == nil {
+		return
+	}
+	s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionLoadMaxY = false, false, "", "", 0
+}
+
+func sessionHasSubagentsTab(s *pane, item Item) bool {
+	if len(item.Subagents) > 0 {
+		return true
+	}
+	return s != nil && item.Session != nil && sessionHistoryFor(s, item) == nil && s.Reading && item.SubagentTotalCount > 0
+}
+
+func activeSessionTab(s *pane, item Item) string {
+	if s == nil || item.Session == nil {
+		return sessionTabQA
+	}
+	if s.SessionSubagents && sessionHasSubagentsTab(s, item) {
+		return sessionTabSubagents
+	}
+	if s.SessionTools {
+		return sessionTabTools
+	}
+	if s.SessionTabKey == item.Key() && (s.SessionTab == sessionTabRecalls || s.SessionTab == sessionTabDocReads) {
+		return s.SessionTab
+	}
+	return sessionTabQA
+}
+
+func sessionDetailScrollKey(s *pane, item Item) string {
+	base := item.Key()
+	switch activeSessionTab(s, item) {
+	case sessionTabSubagents:
+		return base + "/subagents"
+	case sessionTabTools:
+		return base + "/tools"
+	case sessionTabRecalls:
+		return base + "/recalls"
+	case sessionTabDocReads:
+		return base + "/doc-reads"
+	default:
+		return base
+	}
+}
+
 func sessionPageBody(d SessionDetail) string {
 	var body strings.Builder
 	for _, q := range d.QAs {
@@ -46,16 +115,50 @@ func sessionPageBody(d SessionDetail) string {
 }
 
 func sessionCopyBody(s *pane, item Item) string {
-	if s.SessionSubagents && len(item.Subagents) > 0 {
-		var body strings.Builder
-		for _, child := range item.Subagents {
-			fmt.Fprintf(&body, "- [%s] %s (%s) `%s`\n", subagentBadgeLabel(child.Session), projectDisplayTitle(child), child.SessionSummary, child.ID)
+	if s != nil {
+		if s.SessionSubagents && len(item.Subagents) > 0 {
+			var body strings.Builder
+			for _, child := range item.Subagents {
+				fmt.Fprintf(&body, "- [%s] %s (%s) `%s`\n", subagentBadgeLabel(child.Session), projectDisplayTitle(child), child.SessionSummary, child.ID)
+			}
+			return body.String()
 		}
-		return body.String()
-	}
-	if s.SessionTools && sessionHistoryFor(s, item) != nil && item.Detail != nil {
-		body, _ := json.MarshalIndent(item.Detail.Traces, "", "  ")
-		return string(body)
+		page := sessionHistoryFor(s, item)
+		if s.SessionTools && page != nil && item.Detail != nil {
+			body, _ := json.MarshalIndent(item.Detail.Traces, "", "  ")
+			return string(body)
+		}
+		if page != nil && s.SessionTabKey == item.Key() {
+			switch s.SessionTab {
+			case sessionTabRecalls:
+				var body strings.Builder
+				for _, h := range page.SessionRecalls {
+					title := sessionRecallHitTitle(h)
+					if h.LifecycleState == "superseded" {
+						fmt.Fprintf(&body, "- %s（已入遗忘盒子）\n", title)
+					} else {
+						fmt.Fprintf(&body, "- %s\n", title)
+					}
+				}
+				return body.String()
+			case sessionTabDocReads:
+				directPaths, subOnlyPaths := aggregateSessionReadPaths(page.QAs)
+				var body strings.Builder
+				for _, p := range directPaths {
+					fmt.Fprintf(&body, "- %s\n", p)
+				}
+				if len(subOnlyPaths) > 0 {
+					if body.Len() > 0 {
+						body.WriteByte('\n')
+					}
+					body.WriteString("## 子会话读取\n\n")
+					for _, p := range subOnlyPaths {
+						fmt.Fprintf(&body, "- %s\n", p)
+					}
+				}
+				return body.String()
+			}
+		}
 	}
 	return itemPresentation(item).VisibleBody
 }
@@ -321,7 +424,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 			page.QAs, page.Traces, page.SessionRecalls, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, nil, 0, 0, false, false
 			mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
 			item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, "", sessionHistoryUnavailable(page.HistoryMissingReason)
-			s.SessionTools, s.Selected, s.SourcePage = false, &item, &page
+			s.SessionTools, s.SessionTab, s.SessionTabKey, s.Selected, s.SourcePage = false, "", "", &item, &page
 			return
 		}
 		if appendRows && s.SourcePage != nil {
@@ -357,7 +460,7 @@ func (a *App) openSourceRecord(origin *pane, knowledge, session Item, page *Sess
 	cancelPaneRead(s)
 	s.readRequest++
 	s.SourceReturn, s.History, s.SubagentParent, s.SubagentParentPage = location, []Item{knowledge}, nil, nil
-	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.Reading, s.Error = &session, page, subagentDefaultTools(session, page), false, false, ""
+	s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.Reading, s.Error = &session, page, subagentDefaultTools(session, page), false, "", "", false, ""
 	if !containsReadingItem(s.Items, session.Key()) {
 		s.Items = append([]Item{session}, s.Items...)
 	}
@@ -418,18 +521,27 @@ func (a *App) loadMoreSubagents(s *pane, parent Item) {
 }
 
 func sessionTabMeta(s *pane, item Item, p *SessionHistoryPage) (name, scrollKey string, more bool) {
-	if s.SessionTools {
+	switch activeSessionTab(s, item) {
+	case sessionTabTools:
 		return "工具轨迹", item.Key() + "/tools", p.TraceMore
+	case sessionTabQA:
+		return "问答", item.Key(), p.QAMore
+	default:
+		return "", sessionDetailScrollKey(s, item), false
 	}
-	return "问答", item.Key(), p.QAMore
 }
 
 func (a *App) loadMoreSession(s *pane) {
-	if p := s.SourcePage; p != nil && !s.Reading {
-		if s.SessionTools && p.TraceMore {
-			a.readSessionBatch(s, 0, len(p.Traces), true)
-		} else if !s.SessionTools && p.QAMore {
-			a.readSessionBatch(s, len(p.QAs), 0, true)
+	if p := s.SourcePage; p != nil && !s.Reading && s.Selected != nil {
+		switch activeSessionTab(s, *s.Selected) {
+		case sessionTabTools:
+			if p.TraceMore {
+				a.readSessionBatch(s, 0, len(p.Traces), true)
+			}
+		case sessionTabQA:
+			if p.QAMore {
+				a.readSessionBatch(s, len(p.QAs), 0, true)
+			}
 		}
 	}
 }
@@ -560,19 +672,6 @@ func (a *App) sourceContext(c *ui.Context, s *pane) {
 	})
 }
 
-func sessionRecallSummary(recalls []api.SessionRecallHit) string {
-	total, adopted := len(recalls), 0
-	for _, h := range recalls {
-		if h.AdoptionStatus == "read" || h.AdoptionStatus == "edit" {
-			adopted++
-		}
-	}
-	if adopted > 0 {
-		return fmt.Sprintf("召回 %d 条 · %d 条被用到", total, adopted)
-	}
-	return fmt.Sprintf("召回 %d 条", total)
-}
-
 func sessionRecallHitTitle(h api.SessionRecallHit) string {
 	if h.HitKind == "raw_qa" {
 		return "历史问答片段"
@@ -584,22 +683,6 @@ func sessionRecallHitTitle(h api.SessionRecallHit) string {
 		return t
 	}
 	return "未命名记忆"
-}
-
-func sessionRecallAdoptionLabel(h api.SessionRecallHit) (string, ui.Color) {
-	switch h.AdoptionStatus {
-	case "edit":
-		return "✓ 改过它提到的文件", tok.OK
-	case "read":
-		return "✓ 读过它提到的文件", tok.Accent
-	}
-	if h.HitKind == "raw_qa" {
-		return "历史问答", tok.Text4
-	}
-	if h.LifecycleState == "deleted" {
-		return "已删除", tok.Text3
-	}
-	return "未用到", tok.Text3
 }
 
 func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
@@ -742,7 +825,7 @@ func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, filePath, highli
 		tip = "在「文档读取」中查看"
 	}
 	btn := ui.ButtonBase(c.Key(key)).Role(ui.RoleButton).Label(pathCopy).Tooltip(tip).
-		Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+		Cursor(ui.CursorPointer).FillWidth().MinHeight(30).Padding(sp2, sp3).Gap(sp2).Radius(radius).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
 	if highlighted {
 		btn.Background(tok.AccentSofter)
 	} else {
@@ -782,167 +865,134 @@ func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, filePath, highli
 	})
 }
 
-func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, page *SessionHistoryPage) {
-	recalls := page.SessionRecalls
-	directPaths, subagentOnlyPaths := aggregateSessionReadPaths(page.QAs)
-	totalFiles := len(directPaths) + len(subagentOnlyPaths)
-
-	ui.Column(c.Key("session-summary-strip-"+item.Key())).FillWidth().Margin(sp2, 0, sp2, 0).BorderWidth(1, 0, 1, 0).BorderColor(tok.Border).Children(func() {
-		// Row 1: Recall summary
-		if len(recalls) == 0 {
-			ui.Row(c.Key("session-recalls-empty-"+item.Key())).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Children(func() {
-				if !page.SessionRecallsRecorded {
-					ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text4).Shrink(0)
-					ui.Text(c, "召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
-					ui.Spacer(c)
-					ui.Text(c, "该会话早于召回记录功能，未记录").Font(fontUI).FontSize(fsCaption).FontWeight(400).TextColor(tok.Text4).SingleLine().Shrink(0)
-				} else {
-					ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text3).Shrink(0)
-					ui.Text(c, "本场没有召回记忆").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
-				}
-			})
-		} else {
-			toggleKey := "__session_recalls__/" + item.Key()
-			expanded := s.Tools != nil && s.Tools[toggleKey]
-			summary := sessionRecallSummary(recalls)
-			head := ui.ButtonBase(c.Key("session-recalls-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
-				Cursor(ui.CursorPointer).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-			head.Background(kitui.HoverColor(head, "session-recalls-head-"+item.Key(), ui.Transparent, tok.Hover))
-			head.Children(func() {
-				ico := kitui.IconChev
-				if expanded {
-					ico = kitui.IconDown
-				}
-				ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
-				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(tok.Text2).Shrink(0)
-				ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
-				ui.Icon(c, kitui.IconInfo).FontSize(13).TextColor(tok.Text3).Shrink(0).
-					Tooltip("「被用到」表示本场会话中 Agent 读取或修改过该记忆提到的代码或文档路径。")
-			}).OnClick(func() {
-				if s.Tools == nil {
-					s.Tools = map[string]bool{}
-				}
-				s.Tools[toggleKey] = !s.Tools[toggleKey]
-			})
-			if expanded {
-				ui.Column(c).FillWidth().Padding(0, sp1, sp2, sp4).Gap(2).Children(func() {
-					for _, hit := range recalls {
-						h := hit
-						title := sessionRecallHitTitle(h)
-						adoptLabel, adoptColor := sessionRecallAdoptionLabel(h)
-						rowKey := "session-recall-row-" + item.Key() + "-" + h.DatasetID + "-" + h.DocumentID
-						disabled := h.LifecycleState == "deleted" || (h.HitKind == "raw_qa" && strings.TrimSpace(h.SessionID) == "")
-						btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(title).
-							Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-						if disabled {
-							btn.Disabled(true).Background(ui.Transparent)
-						} else {
-							btn.Background(kitui.HoverColor(btn, "session-recall-bg-"+rowKey, ui.Transparent, tok.Hover))
-						}
-						btn.Children(func() {
-							titleColor := tok.Text1
-							if disabled || h.LifecycleState == "superseded" {
-								titleColor = tok.Text3
-							}
-							ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
-							if h.LifecycleState == "superseded" {
-								ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
-							}
-							if adoptLabel != "" {
-								ui.Text(c, adoptLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(adoptColor).SingleLine().Shrink(0)
-							}
-						}).OnClick(func() { a.openSessionRecallHit(s, h) })
-					}
-				})
-			}
-		}
-
-		// Row 2: Document reads summary (hairline separated)
-		ui.Column(c.Key("session-reads-wrap-"+item.Key())).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(tok.Border).Children(func() {
-			if totalFiles == 0 {
-				ui.Row(c.Key("session-reads-empty-"+item.Key())).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Children(func() {
-					ui.Icon(c, kitui.IconDoc).FontSize(13).TextColor(tok.Text3).Shrink(0)
-					ui.Text(c, "没有读取项目文档").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine().Grow(1).MinWidth(0)
-				})
-				return
-			}
-			readsKey := "__session_reads__/" + item.Key()
-			expanded := s.Tools != nil && s.Tools[readsKey]
-			summary := fmt.Sprintf("读取 %d 个文件", totalFiles)
-			if len(subagentOnlyPaths) > 0 {
-				summary += fmt.Sprintf(" · 含子会话 %d 个", len(subagentOnlyPaths))
-			}
-			head := ui.ButtonBase(c.Key("session-reads-toggle-"+item.Key())).Role(ui.RoleButton).Label(summary).
-				Cursor(ui.CursorPointer).FillWidth().Height(36).Padding(0, sp2).Gap(sp2).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
-			head.Background(kitui.HoverColor(head, "session-reads-head-"+item.Key(), ui.Transparent, tok.Hover))
-			head.Children(func() {
-				ico := kitui.IconChev
-				if expanded {
-					ico = kitui.IconDown
-				}
-				ui.Icon(c, ico).FontSize(11).TextColor(tok.Text3).Shrink(0)
-				ui.Icon(c, kitui.IconDoc).FontSize(13).TextColor(tok.Text2).Shrink(0)
-				ui.Text(c, summary).Font(fontUI).FontSize(fsFootnote).FontWeight(500).TextColor(tok.Text2).FontFeatures("tnum").SingleLine().Grow(1).MinWidth(0)
-			}).OnClick(func() {
-				if s.Tools == nil {
-					s.Tools = map[string]bool{}
-				}
-				s.Tools[readsKey] = !s.Tools[readsKey]
-			})
-			if expanded {
-				ui.Column(c).FillWidth().Padding(0, sp1, sp2, sp4).Gap(2).Children(func() {
-					for _, p := range directPaths {
-						a.renderSessionFileRow(c, "session-read-d-"+item.Key()+"-"+p, item.Dataset, p, s.HighlightReadPath)
-					}
-					if len(subagentOnlyPaths) > 0 {
-						ui.Text(c, "子会话读取").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).Padding(sp1, sp2, 0, sp2).SingleLine()
-						for _, p := range subagentOnlyPaths {
-							a.renderSessionFileRow(c, "session-read-s-"+item.Key()+"-"+p, item.Dataset, p, s.HighlightReadPath)
-						}
-					}
-				})
-			}
-		})
-	})
-}
-
 func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 	page := sessionHistoryFor(s, item)
-	if page == nil {
+	loadingInitial := page == nil && item.Session != nil && s != nil && s.Reading
+	if page == nil && !loadingInitial {
 		return false
 	}
-	a.renderSessionRecallsStrip(c, s, item, page)
-	subTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), len(item.Subagents) > 0
-	if !hasSubs {
+	subTotal, hasSubs := max(item.SubagentTotalCount, len(item.Subagents)), sessionHasSubagentsTab(s, item)
+	if !hasSubs && s != nil {
 		s.SessionSubagents = false
 	}
-	selected, labels, statusText := 0, []string{"问答", "工具轨迹"}, fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
+
+	var recalls []api.SessionRecallHit
+	var directPaths, subagentOnlyPaths []string
+	if page != nil {
+		recalls = page.SessionRecalls
+		directPaths, subagentOnlyPaths = aggregateSessionReadPaths(page.QAs)
+	}
+	totalFiles := len(directPaths) + len(subagentOnlyPaths)
+
+	recallLabel := "召回记忆"
+	if len(recalls) > 0 {
+		recallLabel = fmt.Sprintf("召回 %d 条记忆", len(recalls))
+	}
+	docReadLabel := "读取文档"
+	if totalFiles > 0 {
+		docReadLabel = fmt.Sprintf("读取 %d 个文件", totalFiles)
+	}
+
+	type sessionTabDef struct {
+		kind  string
+		label string
+	}
+	tabDefs := make([]sessionTabDef, 0, 5)
+	tabDefs = append(tabDefs,
+		sessionTabDef{sessionTabQA, "问答"},
+		sessionTabDef{sessionTabTools, "工具轨迹"},
+	)
 	if hasSubs {
-		labels = append(labels, fmt.Sprintf("子会话 (%d)", subTotal))
+		tabDefs = append(tabDefs, sessionTabDef{sessionTabSubagents, fmt.Sprintf("子会话 (%d)", subTotal)})
 	}
-	if hasSubs && s.SessionSubagents {
-		selected, statusText = 2, fmt.Sprintf("共 %d 个关联子会话", subTotal)
-	} else if s.SessionTools {
-		selected, statusText = 1, fmt.Sprintf("工具轨迹 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
-	}
-	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp3).Margin(sp1, 0, sp1, 0).Children(func() {
-		kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {
-			s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = selected == 1, hasSubs && selected == 2, 0
-		})
-		homeText(c, statusText, homeMeta).FontFeatures("tnum")
-		ui.Spacer(c)
-		if !s.SessionSubagents {
-			if name, key, more := sessionTabMeta(s, item, page); more {
-				a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, key), true)
-			}
+	tabDefs = append(tabDefs,
+		sessionTabDef{sessionTabRecalls, recallLabel},
+		sessionTabDef{sessionTabDocReads, docReadLabel},
+	)
+
+	curTab := activeSessionTab(s, item)
+	labels := make([]string, len(tabDefs))
+	selected := 0
+	for idx, td := range tabDefs {
+		labels[idx] = td.label
+		if td.kind == curTab {
+			selected = idx
 		}
-		kitui.RefreshAction(c, &tok.Tokens, "重新读取会话", func() { s.SessionLoadMaxY = 0; a.loadSessionPage(s, 0, 0) }).Disabled(s.Reading)
+	}
+
+	var statusText string
+	if loadingInitial {
+		statusText = orDefault(strings.TrimSpace(item.SessionSummary), "正在读取会话…")
+	} else {
+		switch curTab {
+		case sessionTabSubagents:
+			statusText = fmt.Sprintf("共 %d 个关联子会话", subTotal)
+		case sessionTabTools:
+			statusText = fmt.Sprintf("工具轨迹 · 已加载 %d / %d", len(page.Traces), page.ToolCount)
+		case sessionTabRecalls:
+			if !page.SessionRecallsRecorded && len(recalls) == 0 {
+				statusText = "未记录召回记忆"
+			} else {
+				statusText = fmt.Sprintf("共 %d 条召回记忆", len(recalls))
+			}
+		case sessionTabDocReads:
+			if len(subagentOnlyPaths) > 0 {
+				statusText = fmt.Sprintf("共 %d 个项目文档 · 含子会话 %d 个", totalFiles, len(subagentOnlyPaths))
+			} else {
+				statusText = fmt.Sprintf("共 %d 个项目文档", totalFiles)
+			}
+		default:
+			statusText = fmt.Sprintf("问答 · 已加载 %d / %d", len(page.QAs), page.Count)
+		}
+	}
+
+	ui.Column(c).FillWidth().Gap(sp2).Margin(sp1, 0, 0, 0).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(sp2).Children(func() {
+			kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {
+				if s == nil || selected < 0 || selected >= len(tabDefs) {
+					return
+				}
+				switch chosen := tabDefs[selected].kind; chosen {
+				case sessionTabTools:
+					s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionLoadMaxY = true, false, "", "", 0
+				case sessionTabSubagents:
+					s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionLoadMaxY = false, hasSubs, "", "", 0
+				case sessionTabRecalls, sessionTabDocReads:
+					setSessionExtraTab(s, item, chosen)
+				default:
+					resetSessionTabs(s)
+				}
+			})
+			ui.Spacer(c)
+			kitui.RefreshAction(c, &tok.Tokens, "重新读取会话", func() {
+				s.SessionLoadMaxY = 0
+				a.loadSessionPage(s, 0, 0)
+			}).Disabled(s.Reading || page == nil)
+		})
+		ui.Row(c).FillWidth().MinHeight(20).AlignItems(ui.Center).Gap(sp2).Children(func() {
+			homeText(c, statusText, homeMeta).FontFeatures("tnum").SingleLine()
+			if curTab == sessionTabRecalls {
+				ui.Box(c.Key("session-recall-info-"+item.Key())).Label("召回记忆说明").Tooltip(sessionRecallInfoTooltip).
+					Size(18, 18).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).Children(func() {
+					ui.Icon(c, kitui.IconInfo).FontSize(13).TextColor(tok.Text3)
+				})
+			}
+			ui.Spacer(c)
+			if page != nil && (curTab == sessionTabQA || curTab == sessionTabTools) {
+				if name, key, more := sessionTabMeta(s, item, page); more {
+					a.renderSessionLoadMoreAction(c, s, name, projectDetailScroll(s, key), true)
+				}
+			}
+		})
 	})
 	return true
 }
 
 func sessionHistoryFor(s *pane, item Item) *SessionHistoryPage {
-	if p := s.SourcePage; p != nil && p.ID == item.ID && p.Dataset == item.Dataset {
+	if s == nil {
+		return nil
+	}
+	if p := s.SourcePage; p != nil && p.ID == item.ID && (p.Dataset == item.Dataset || api.SameDataset(p.Dataset, item.Dataset)) {
 		return p
 	}
 	return nil
@@ -950,7 +1000,8 @@ func sessionHistoryFor(s *pane, item Item) *SessionHistoryPage {
 
 func (a *App) checkSessionAutoLoad(s *pane, item Item, scroll *ui.ScrollState) {
 	p := sessionHistoryFor(s, item)
-	if p == nil || s.SessionSubagents || s.Reading || s.Error != "" || scroll == nil {
+	curTab := activeSessionTab(s, item)
+	if p == nil || (curTab != sessionTabQA && curTab != sessionTabTools) || s.Reading || s.Error != "" || scroll == nil {
 		return
 	}
 	if _, _, more := sessionTabMeta(s, item, p); more && scroll.MaxY > 0 && scroll.MaxY > s.SessionLoadMaxY && scroll.Y >= scroll.MaxY-120 {

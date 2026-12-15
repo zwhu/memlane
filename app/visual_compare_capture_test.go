@@ -269,6 +269,68 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		save("raw-recall-unavailable", tArchive, dark)
 		require(t, tArchive.HasText("本次召回的原始问答已清除或暂不可用"), "raw recall screenshot is missing the unavailable banner")
 
+		// 2b. Session tabs (Recalls & Doc Reads) + L3 centered subagent global scroll
+		tabsApp := projectUIFixture()
+		tabsApp.SetAppearancePreferenceForTest(dark)
+		tabsApp.kind = "原始记录"
+		tabsPane := tabsApp.state()
+		tabsSess := Session{ID: "codex_tabs", Dataset: "ds", Agent: "codex", AgentKind: "codex", User: "owner", ArchiveBacked: true}
+		tabsHist := SessionHistoryPage{
+			Paging: true,
+			SessionDetail: SessionDetail{
+				Session:                tabsSess,
+				Label:                  "重构会话标签与全局滚动对齐",
+				Count:                  2,
+				ToolCount:              1,
+				SessionRecallsRecorded: true,
+				SessionRecalls: []api.SessionRecallHit{
+					{DatasetID: "ds", DocumentID: "m1", Title: "三栏几何与阅读栏最大宽 680px 规范"},
+					{DatasetID: "ds", DocumentID: "m2", Title: "异步状态撤权与后台刷新不变量"},
+					{DatasetID: "ds", DocumentID: "m3", Title: "早期已换版视觉约定", LifecycleState: "superseded"},
+				},
+				QAs: []QA{
+					{
+						ArchiveID:         "301",
+						ID:                "q-1",
+						Question:          "把召回记忆和读取文件合并到会话分段标签，并保持左右严格对齐。",
+						Answer:            "已完成五标签整合、去除被用到标注，并将头部收入全局滚动容器。",
+						ReadPaths:         []string{"AGENTS.md", "app/AGENTS.md", "docs/design/visual-standards-v4-20261120.md"},
+						SubagentReadPaths: []string{".agents/skills/ui-motion-craft/SKILL.md"},
+					},
+				},
+			},
+		}
+		tabsPane.Loaded = true
+		tabsItem, tabsPage := sessionItemFromHistoryPage(Item{Session: &tabsSess}, tabsHist)
+		tabsItem.Subagents = []Item{{ID: "sub-1", Dataset: "ds", Kind: "会话", Title: "核对双外观截图对比度", Session: &Session{ID: "sub-1", Dataset: "ds", IsSubagent: true, SubagentRole: "verifier"}}}
+		tabsItem.SubagentTotalCount = 1
+		tabsPane.Items, tabsPane.Selected, tabsPane.SourcePage = []Item{tabsItem}, &tabsItem, tabsPage
+		tabsPane.Tools = map[string]bool{tabsItem.Key() + "/rp/q:q-1": true}
+		ttTabs := ui.NewTester(tabsApp.View, 1200, 820)
+		save("session-tabs-qa-expanded", ttTabs, dark)
+		setSessionExtraTab(tabsPane, tabsItem, sessionTabRecalls)
+		save("session-recalls-tab", ttTabs, dark)
+		setSessionExtraTab(tabsPane, tabsItem, sessionTabDocReads)
+		tabsPane.HighlightReadPath = "app/AGENTS.md"
+		save("session-doc-reads-tab", ttTabs, dark)
+
+		l3SubSess := tabsSess
+		l3SubSess.ID = "codex_sub_l3"
+		l3SubSess.IsSubagent = true
+		l3SubSess.ParentSessionID = "codex_tabs"
+		l3SubSess.SubagentRole = "session-ui"
+		l3Hist := tabsHist
+		l3Hist.Session = l3SubSess
+		l3Hist.ParentLabel = "重构会话标签与全局滚动对齐"
+		l3Item, l3Page := sessionItemFromHistoryPage(Item{Session: &l3SubSess}, l3Hist)
+		l3Pane := &pane{Selected: &l3Item, SourcePage: l3Page, HighlightReadPath: "app/AGENTS.md", Tools: map[string]bool{l3Item.Key() + "/rp/q:q-1": true}}
+		ttL3 := ui.NewTester(func(c *ui.Context) {
+			ui.Column(c).Fill().Background(tok.Bg).Children(func() {
+				tabsApp.renderGlobalSessionDetail(c, l3Pane, "Memlane", l3Item, nil)
+			})
+		}, 980, 820)
+		save("session-l3-subagent-align", ttL3, dark)
+
 		// 3. Common knowledge 3-column
 		cm := commonUIFixture()
 		cm.SetAppearancePreferenceForTest(dark)

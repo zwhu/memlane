@@ -210,7 +210,7 @@ func (a *App) load(s *pane) {
 					}
 				}
 				if q == "" && s.HighlightReadPath == "" && (!refreshing || !s.Selected.BodyLoaded) {
-					s.Selected, s.SubagentParent, s.SubagentParentPage, s.SessionSubagents = nil, nil, nil, false
+					s.Selected, s.SubagentParent, s.SubagentParentPage, s.SessionSubagents, s.SessionTab, s.SessionTabKey = nil, nil, nil, false, "", ""
 					s.Error = "选中内容已不在当前页面，请重新选择"
 				}
 			} else if rawFeed && len(s.Items) > 0 && !s.Locating && usedV2Raw && (s.RawRecall == nil || !s.RawRecall.UnavailableOnly) {

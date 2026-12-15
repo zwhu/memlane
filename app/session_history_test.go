@@ -875,3 +875,177 @@ func TestSubagentUILinkingQAsToolsAndReturnLightDark(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionTabsGlobalScrollAlignmentAndFlickerFreeSwitch(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	a := projectUIFixture()
+	a.kind = "原始记录"
+	s := a.state()
+
+	sess := Session{ID: "codex_tabs-align", Dataset: "ds", User: "owner", Updated: now, ArchiveBacked: true}
+	page := SessionHistoryPage{
+		Paging: true,
+		Limit:  20,
+		SessionDetail: SessionDetail{
+			Session:                sess,
+			Label:                  "统一会话标签与全局滚动对齐验证",
+			Count:                  12,
+			ToolCount:              1,
+			SessionRecallsRecorded: true,
+			SessionRecalls: []api.SessionRecallHit{
+				{DatasetID: "ds", DocumentID: "m1", Title: "核心边界记忆", AdoptionStatus: "edit"},
+				{DatasetID: "ds", DocumentID: "m2", Title: "旧版规范记忆", LifecycleState: "superseded", AdoptionStatus: "none"},
+			},
+		},
+	}
+	for idx := range 12 {
+		q := QA{
+			ID:       fmt.Sprintf("q-%d", idx),
+			Question: fmt.Sprintf("用户提问第 %d 轮", idx+1),
+			Answer:   fmt.Sprintf("Agent 详细回答第 %d 轮，包含多段文字以验证全局滚动。", idx+1),
+		}
+		if idx == 0 {
+			q.ReadPaths = []string{"AGENTS.md", "core/AGENTS.md"}
+			q.SubagentReadPaths = []string{"docs/architecture/boundaries.md"}
+		}
+		page.QAs = append(page.QAs, q)
+	}
+	page.Traces = []Trace{{ID: "t-1", Name: "read_file", Status: "success"}}
+	item, pagePtr := sessionItemFromHistoryPage(Item{Kind: "会话"}, page)
+
+	// 1. Item 1: Frame-1 session selection renders header + tab bar stably with 0 skeleton flash and 0 second fade blink on ready.
+	stubSess := sess
+	stubItem := Item{
+		ID: sess.ID, Dataset: "ds", Kind: "会话", Title: item.Title,
+		SessionSummary: "已保存 12 轮问答 · 1 条工具轨迹", Date: now,
+		Session: &stubSess, SubagentTotalCount: 2,
+	}
+	s.Loaded = true
+	s.Items = []Item{stubItem}
+	s.Selected = &stubItem
+	s.SourcePage = nil
+	s.Reading = true
+	s.SessionReadStartedAt = time.Now()
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.Frame()
+	if _, ok := tt.Find("会话内容类型"); !ok || !tt.HasText("子会话 (2)") || !tt.HasText("召回记忆") || !tt.HasText("读取文档") {
+		t.Fatalf("frame-1 loading session missing stable tab bar: %v", tt.Texts())
+	}
+	fadeDuringLoad := a.motionRuns.docBodyFade
+
+	// Transition loading -> ready (simulate <15ms local gateway response): zero second docBodyFade blink.
+	s.Reading = false
+	s.SessionReadStartedAt = time.Time{}
+	s.Selected = &item
+	s.SourcePage = pagePtr
+	tt.Frame()
+	if a.motionRuns.docBodyFade != fadeDuringLoad {
+		t.Fatalf("loading -> ready caused extra docBodyFade blink (%d -> %d)", fadeDuringLoad, a.motionRuns.docBodyFade)
+	}
+
+	// 2. Item 9 + Item 2 + Item 3 + Item 7: Verify merged tabs, removal of 被用到, ⓘ tooltip, and spacious file rows.
+	if !tt.HasText("召回 2 条记忆") || !tt.HasText("读取 3 个文件") {
+		t.Fatalf("merged session tabs missing counts: %v", tt.Texts())
+	}
+	// Expand per-QA read paths and verify Item 7 MinHeight(30) & 4px gap.
+	const turnRPSummary = "读取 3 个文件 · AGENTS.md、core/AGENTS.md、boundaries.md"
+	clickProjectUI(t, tt, turnRPSummary)
+	tt.Frame()
+	rFile1, okF1 := tt.Find("AGENTS.md")
+	rFile2, okF2 := tt.Find("core/AGENTS.md")
+	if !okF1 || !okF2 || rFile1.H < 30 || rFile2.H < 30 || (rFile2.Y-(rFile1.Y+rFile1.H)) < 3.5 {
+		t.Fatalf("per-QA file rows cramped or zero-gap: f1=%+v (ok=%v) f2=%+v (ok=%v)", rFile1, okF1, rFile2, okF2)
+	}
+
+	// Switch to 召回 2 条记忆 tab.
+	clickProjectUI(t, tt, "召回 2 条记忆")
+	tt.Frame()
+	if !tt.HasText("核心边界记忆") || !tt.HasText("旧版规范记忆") || !tt.HasText("已入遗忘盒子") || !tt.HasText("共 2 条召回记忆") {
+		t.Fatalf("recall tab missing recall hits: %v", tt.Texts())
+	}
+	if _, ok := tt.Find("召回记忆说明"); !ok {
+		t.Fatalf("recall tab missing ⓘ 召回记忆说明 icon")
+	}
+	for _, retired := range []string{"被用到", "未用到", "改过它提到的文件", "读过它提到的文件"} {
+		if tt.HasText(retired) {
+			t.Fatalf("recall tab rendered retired adoption label %q", retired)
+		}
+	}
+	if gotCopy := sessionCopyBody(s, item); !strings.Contains(gotCopy, "核心边界记忆") || !strings.Contains(gotCopy, "旧版规范记忆（已入遗忘盒子）") {
+		t.Fatalf("recall tab copy body mismatch: %q", gotCopy)
+	}
+
+	// Switch to 读取 3 个文件 tab.
+	clickProjectUI(t, tt, "读取 3 个文件")
+	tt.Frame()
+	if !tt.HasText("共 3 个项目文档 · 含子会话 1 个") || !tt.HasText("子会话读取") || !tt.HasText("docs/architecture/boundaries.md") {
+		t.Fatalf("doc-reads tab missing summary or subagent group: %v", tt.Texts())
+	}
+	dFile1, okD1 := tt.Find("AGENTS.md")
+	dFile2, okD2 := tt.Find("core/AGENTS.md")
+	if !okD1 || !okD2 || dFile1.H < 30 || (dFile2.Y-(dFile1.Y+dFile1.H)) < 3.5 {
+		t.Fatalf("doc-reads tab file rows cramped: d1=%+v d2=%+v", dFile1, dFile2)
+	}
+	if gotCopy := sessionCopyBody(s, item); !strings.Contains(gotCopy, "AGENTS.md") || !strings.Contains(gotCopy, "## 子会话读取") {
+		t.Fatalf("doc-reads tab copy body mismatch: %q", gotCopy)
+	}
+
+	// 3. Item 4 (Global Scroll): scrolling QA view moves the header inside VirtualizedList rather than pinning half the window.
+	clickProjectUI(t, tt, "问答")
+	tt.Frame()
+	barAtTop, okTop := tt.Find("项目内容工具栏")
+	require(t, okTop, "missing 项目内容工具栏 at top")
+	tt.Scroll(900, 400, 0, 260)
+	tt.Frame()
+	if barAfterScroll, okAfter := tt.Find("项目内容工具栏"); okAfter && barAfterScroll.Y >= barAtTop.Y-10 {
+		t.Fatalf("header remained pinned outside global scroll: before=%+v after=%+v", barAtTop, barAfterScroll)
+	}
+
+	// 4. Item 5 (Strict 680px Left/Right Alignment) & Item 6 (Symmetric sp4=16px subagentContext margins) via renderGlobalSessionDetail at 980px L3 width.
+	subSess := Session{
+		ID: "codex_sub-align", Dataset: "ds", User: "owner", Updated: now,
+		IsSubagent: true, ParentSessionID: "codex_parent", SubagentRole: "worker", ArchiveBacked: true,
+	}
+	subPage := page
+	subPage.Session = subSess
+	subPage.ParentLabel = "上游主会话标题"
+	subItem, subPagePtr := sessionItemFromHistoryPage(Item{Kind: "会话"}, subPage)
+	l3Pane := &pane{Selected: &subItem, SourcePage: subPagePtr, HighlightReadPath: "core/AGENTS.md", Tools: map[string]bool{}}
+
+	ttL3 := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Background(tok.Bg).Children(func() {
+			a.renderGlobalSessionDetail(c, l3Pane, "Memlane", subItem, nil)
+		})
+	}, 980, 820)
+	ttL3.Frame()
+
+	subBackRect, okBack := ttL3.Find("返回主会话")
+	metaBarRect, okMeta := ttL3.Find("会话内容工具栏")
+	segRect, okSeg := ttL3.Find("会话内容类型")
+	refreshRect, okRef := ttL3.Find("重新读取会话")
+	rpToggleRect, okRP := ttL3.Find(turnRPSummary)
+	if !okBack || !okMeta || !okSeg || !okRef || !okRP {
+		t.Fatalf("L3 alignment elements missing: back=%v meta=%v seg=%v ref=%v rp=%v", okBack, okMeta, okSeg, okRef, okRP)
+	}
+	// Centered 680px column inside 980px viewport -> X = 150, W = 680, Right = 830.
+	if math.Abs(float64(metaBarRect.W-680)) > 1 || math.Abs(float64(metaBarRect.X-150)) > 1 {
+		t.Fatalf("expected 680px centered column at X=150, got metaBar=%+v", metaBarRect)
+	}
+	if math.Abs(float64(segRect.X-metaBarRect.X)) > 1 ||
+		math.Abs(float64((refreshRect.X+refreshRect.W)-(metaBarRect.X+metaBarRect.W))) > 1 ||
+		math.Abs(float64(rpToggleRect.X-metaBarRect.X)) > 1 ||
+		math.Abs(float64((rpToggleRect.X+rpToggleRect.W)-(metaBarRect.X+metaBarRect.W))) > 1 {
+		t.Fatalf("horizontal left/right alignment mismatch: meta=%+v seg=%+v refresh=%+v rpToggle=%+v",
+			metaBarRect, segRect, refreshRect, rpToggleRect)
+	}
+	// Item 6: subagentContext banner outer padding is sp3 (12px) + 1px border = 13px above/below back button (height 24 -> banner height 50).
+	// Banner top = 16px (Sp3=12 + sp1=4), so back button Y ≈ 16 + 13 = 29; banner bottom = 16 + 50 = 66, metaBar.Y ≈ 66 + 16 = 82 (symmetric 16px top & bottom!).
+	bannerTop := subBackRect.Y - 13
+	bannerBottom := subBackRect.Y + subBackRect.H + 13
+	bottomGap := metaBarRect.Y - bannerBottom
+	if math.Abs(float64(bannerTop-16)) > 2 || math.Abs(float64(bottomGap-16)) > 2 {
+		t.Fatalf("subagentContext top/bottom margin asymmetric: bannerTop=%.1f bottomGap=%.1f (back=%+v meta=%+v)",
+			bannerTop, bottomGap, subBackRect, metaBarRect)
+	}
+}

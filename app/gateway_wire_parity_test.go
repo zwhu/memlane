@@ -5689,17 +5689,26 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	})
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	const wantSummary = "召回 5 条 · 1 条被用到"
-	if !tt.HasText(wantSummary) {
-		t.Fatalf("session detail missing recall summary strip %q; texts=%v", wantSummary, tt.Texts())
+	const wantRecallTab = "召回 5 条记忆"
+	if !tt.HasText(wantRecallTab) || !tt.HasText("读取文档") {
+		t.Fatalf("session detail missing recall/doc-reads tabs %q; texts=%v", wantRecallTab, tt.Texts())
 	}
+	clickProjectUI(t, tt, "读取文档")
 	if !tt.HasText("没有读取项目文档") {
-		t.Fatalf("session detail missing empty reads summary row; texts=%v", tt.Texts())
+		t.Fatalf("session detail doc-reads tab missing empty reads notice; texts=%v", tt.Texts())
 	}
-	clickProjectUI(t, tt, wantSummary)
-	for _, wantText := range []string{"锚点记忆标题", "✓ 改过它提到的文件", "已换版旧记忆", "已入遗忘盒子", "已删除记忆", "通用规范", "历史问答片段"} {
+	clickProjectUI(t, tt, wantRecallTab)
+	for _, wantText := range []string{"锚点记忆标题", "已换版旧记忆", "已入遗忘盒子", "已删除记忆", "通用规范", "历史问答片段"} {
 		if !tt.HasText(wantText) {
-			t.Fatalf("expanded session recalls missing %q; texts=%v", wantText, tt.Texts())
+			t.Fatalf("session recalls tab missing %q; texts=%v", wantText, tt.Texts())
+		}
+	}
+	if _, ok := tt.Find("召回记忆说明"); !ok {
+		t.Fatalf("session recalls tab missing info icon 召回记忆说明")
+	}
+	for _, retired := range []string{"被用到", "未用到", "改过它提到的文件", "读过它提到的文件"} {
+		if tt.HasText(retired) {
+			t.Fatalf("session recalls tab still rendered retired adoption text %q: %v", retired, tt.Texts())
 		}
 	}
 	if tt.HasText("机密已删除标题") || tt.HasText("mem-deleted") {

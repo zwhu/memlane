@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -14,7 +15,7 @@ import (
 type detailContentKey = kitui.ContentKey
 type detailChunkCache = kitui.ChunkCache
 
-func newDetailChunkCache() *detailChunkCache { return kitui.NewChunkCache() }
+func newDetailChunkCache() *detailChunkCache         { return kitui.NewChunkCache() }
 func markdownContentKey(src string) detailContentKey { return kitui.MarkdownContentKey(src) }
 func shouldVirtualizeMarkdown(src string) bool       { return kitui.ShouldVirtualizeMarkdown(src) }
 func splitMarkdownChunks(src string) []string        { return kitui.SplitMarkdownChunks(src) }
@@ -25,7 +26,10 @@ func projectDetailScroll(s *pane, key string) *ui.ScrollState {
 type detailRowKind uint8
 
 const (
-	detailRowDocChunk detailRowKind = iota
+	detailRowHeader detailRowKind = iota
+	detailRowLoadingSkeleton
+	detailRowMissingHistory
+	detailRowDocChunk
 	detailRowUnrecognized
 	detailRowTail
 	detailRowSessionCoverage
@@ -37,19 +41,34 @@ const (
 	detailRowTraceBody
 	detailRowSubagentIntro
 	detailRowSubagentCard
+	detailRowRecallHit
+	detailRowDocReadGroup
+	detailRowDocReadFile
 	detailRowSessionFooter
 )
 
 type detailRow struct {
-	kind                                         detailRowKind
-	key, text, roleLabel, toolKey, messageID     string
-	manualExtractState                           string
-	trace                                        Trace
-	child                                        Item
-	qaReadPaths, qaPostErrorPaths, qaSubagentPaths []string
-	qaTruncated                                  int
-	expanded, first, last, truncated                                  bool
+	kind                                                                  detailRowKind
+	key, text, roleLabel, toolKey, messageID                              string
+	manualExtractState, filePath                                          string
+	headerFn                                                              func(*ui.Context)
+	trace                                                                 Trace
+	child                                                                 Item
+	recallHit                                                             api.SessionRecallHit
+	qaReadPaths, qaPostErrorPaths, qaSubagentPaths                        []string
+	qaTruncated                                                           int
+	expanded, first, last, truncated, hasBanner                           bool
 	showLoadFull, codeSplit, recalled, sourceAnchor, highlightRead, empty bool
+}
+
+func headerHasBanner(s *pane, i Item) bool {
+	return sourceSession(s) || (i.Session != nil && i.Session.IsSubagent)
+}
+
+func prependHeaderRow(key string, hasBanner bool, fn func(*ui.Context), rows []detailRow) []detailRow {
+	out := make([]detailRow, 0, len(rows)+1)
+	out = append(out, detailRow{kind: detailRowHeader, key: "header:" + key, hasBanner: hasBanner, headerFn: fn})
+	return append(out, rows...)
 }
 
 func hasDetailTail(i Item) bool {
@@ -102,6 +121,12 @@ func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, 
 }
 
 func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
+	if i.Detail == nil {
+		if s != nil && s.Reading && (s.SessionReadStartedAt.IsZero() || time.Since(s.SessionReadStartedAt) >= 120*time.Millisecond) {
+			return []detailRow{{kind: detailRowLoadingSkeleton, key: "skeleton:" + i.Key()}}
+		}
+		return nil
+	}
 	seen := map[string]int{}
 	uniqueKey := func(base string) string {
 		n := seen[base]
@@ -117,7 +142,9 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		}
 		return rows
 	}
-	if paged && s.SessionSubagents && len(i.Subagents) > 0 {
+	tab := activeSessionTab(s, i)
+	page := sessionHistoryFor(s, i)
+	if paged && tab == sessionTabSubagents && len(i.Subagents) > 0 {
 		rows := make([]detailRow, 0, len(i.Subagents)+2)
 		rows = append(rows, detailRow{kind: detailRowSubagentIntro, key: "sub-intro:" + i.Key()})
 		for _, child := range i.Subagents {
@@ -125,7 +152,44 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 		}
 		return appendTail(rows)
 	}
-	if paged && s.SessionTools {
+	if paged && tab == sessionTabRecalls && page != nil {
+		recalls := page.SessionRecalls
+		rows := make([]detailRow, 0, max(1, len(recalls))+1)
+		switch {
+		case !page.SessionRecallsRecorded && len(recalls) == 0:
+			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-recalls-unrecorded:" + i.Key(), text: "该会话早于召回记录功能，未记录"})
+		case len(recalls) == 0:
+			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-recalls:" + i.Key(), text: "本场没有召回记忆"})
+		default:
+			for idx, hit := range recalls {
+				rows = append(rows, detailRow{
+					kind:      detailRowRecallHit,
+					key:       uniqueKey(fmt.Sprintf("recall:%s:%s:%d", hit.DatasetID, hit.DocumentID, idx)),
+					recallHit: hit,
+				})
+			}
+		}
+		return appendTail(rows)
+	}
+	if paged && tab == sessionTabDocReads && page != nil {
+		directPaths, subagentOnlyPaths := aggregateSessionReadPaths(page.QAs)
+		rows := make([]detailRow, 0, max(1, len(directPaths)+len(subagentOnlyPaths)+2))
+		if len(directPaths) == 0 && len(subagentOnlyPaths) == 0 {
+			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-doc-reads:" + i.Key(), text: "没有读取项目文档"})
+		} else {
+			for _, p := range directPaths {
+				rows = append(rows, detailRow{kind: detailRowDocReadFile, key: uniqueKey("doc-read-d:" + p), filePath: p})
+			}
+			if len(subagentOnlyPaths) > 0 {
+				rows = append(rows, detailRow{kind: detailRowDocReadGroup, key: "doc-read-sub-group:" + i.Key(), text: "子会话读取", first: len(directPaths) == 0})
+				for _, p := range subagentOnlyPaths {
+					rows = append(rows, detailRow{kind: detailRowDocReadFile, key: uniqueKey("doc-read-s:" + p), filePath: p})
+				}
+			}
+		}
+		return appendTail(rows)
+	}
+	if paged && tab == sessionTabTools {
 		rows := make([]detailRow, 0, len(i.Detail.Traces)+3)
 		if i.Detail.ToolCount == 0 && len(i.Detail.Traces) == 0 {
 			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-tools:" + i.Key(), text: "此会话尚无已保存的工具轨迹。"})
@@ -229,6 +293,10 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 }
 
 func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState, rows []detailRow) {
+	a.renderDetailRowListAligned(c, s, i, scrollKey, scroll, rows, false)
+}
+
+func (a *App) renderDetailRowListAligned(c *ui.Context, s *pane, i Item, scrollKey string, scroll *ui.ScrollState, rows []detailRow, centerRows bool) {
 	listState := kitui.ListStateFor(&s.DetailLists, scrollKey)
 	if recall := s.RawRecall; sessionMatchesRawRecall(recall, &i) && recall.RevealMessage {
 		for idx, row := range rows {
@@ -261,9 +329,112 @@ func (a *App) renderDetailRowList(c *ui.Context, s *pane, i Item, scrollKey stri
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
+	hasHeader := len(rows) > 0 && rows[0].kind == detailRowHeader
+	fadeRun := a.motionRuns.docBodyFade
 	kitui.VirtualizedList(c, "detail-list-"+scrollKey, listState, scroll, len(rows),
 		func(n int) any { return rows[n].key },
-		func(row ui.ListRow) { a.renderDetailRow(row.Context, s, i, rows[row.Index], mdOpts) })
+		func(row ui.ListRow) {
+			if hasHeader && fadeRun > 0 && row.Index > 0 && row.Index <= 8 {
+				fadeEl := ui.Column(row.Context.Key(fmt.Sprintf("vrow-fade-%d", fadeRun))).FillWidth()
+				a.poseEnter.ContentFade(row.Context, fadeEl, fmt.Sprintf("vrow:%s:%d", scrollKey, row.Index), fadeRun)
+				fadeEl.Children(func() {
+					a.renderDetailRowAligned(row.Context, s, i, rows[row.Index], mdOpts, centerRows)
+				})
+				return
+			}
+			a.renderDetailRowAligned(row.Context, s, i, rows[row.Index], mdOpts, centerRows)
+		})
+}
+
+func (a *App) renderReadOnlySessionHeader(c *ui.Context, s *pane, projectName string, item Item) {
+	key := item.Key()
+	ui.Column(c).FillWidth().Gap(sp3).Children(func() {
+		if headerHasBanner(s, item) {
+			ui.Column(c).FillWidth().Gap(sp3).Margin(0, 0, sp1, 0).Children(func() {
+				if sourceSession(s) {
+					a.sourceContext(c, s)
+				}
+				a.subagentContext(c, s, item)
+			})
+		}
+		detailToolbarRow(c, "会话内容工具栏", func() {
+			agentLogo(c, recentAgentIcon(item), 18).Shrink(0)
+			status := sessionSourceAgentDisplay(item)
+			if projectName != "" {
+				status += " · " + projectName
+			}
+			if item.Date != "" {
+				status += " · " + displayDate(item.Date)
+			}
+			homeText(c, status, homeBody).SingleLine()
+			if item.Session != nil {
+				if label := codexAuxiliaryLabel(item.Session.AuxiliaryKind); label != "" {
+					v4NeutralChip(c, label, "记录类型："+label)
+				}
+			}
+			ui.Spacer(c)
+		})
+		if title := projectDisplayTitle(item); title != "" {
+			ui.Column(c).FillWidth().Gap(sp1).Children(func() {
+				t := homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0)
+				if !a.projectUI.Expanded[key] {
+					t.MaxLines(3)
+				}
+				if item.Session != nil {
+					if idLabel := itemSessionIdentity(item); idLabel != title {
+						homeText(c, idLabel, homeMeta)
+					}
+				}
+				if len([]rune(title)) > 80 {
+					label := "展开完整标题"
+					if a.projectUI.Expanded[key] {
+						label = "收起标题"
+					}
+					projectLink(c, label, func() {
+						if a.projectUI.Expanded == nil {
+							a.projectUI.Expanded = map[string]bool{}
+						}
+						a.projectUI.Expanded[key] = !a.projectUI.Expanded[key]
+					})
+				}
+			})
+		}
+		if s != nil && s.Error != "" {
+			homeText(c, "内容未刷新 · "+s.Error, homeMeta)
+		}
+		paged := item.Detail != nil && sessionHistoryFor(s, item) != nil
+		if (paged && (!sessionHistoryMissing(item) || len(item.Subagents) > 0)) || (item.Session != nil && item.Detail == nil && s != nil && s.Reading) {
+			a.sessionHistoryControls(c, s, item)
+		}
+	})
+}
+
+func (a *App) renderGlobalSessionDetail(c *ui.Context, s *pane, projectName string, item Item, customHeader func(*ui.Context)) {
+	scrollKey := sessionDetailScrollKey(s, item)
+	scroll := projectDetailScroll(s, scrollKey)
+	paged := item.Detail != nil && sessionHistoryFor(s, item) != nil
+	if paged {
+		a.checkSessionAutoLoad(s, item, scroll)
+	}
+	headerFn := customHeader
+	if headerFn == nil {
+		headerFn = func(hc *ui.Context) {
+			a.renderReadOnlySessionHeader(hc, s, projectName, item)
+		}
+	}
+	hasBanner := headerHasBanner(s, item)
+	var bodyRows []detailRow
+	if sessionHistoryMissing(item) && !(paged && activeSessionTab(s, item) == sessionTabSubagents && len(item.Subagents) > 0) {
+		reason := ""
+		if item.Detail != nil {
+			reason = item.Detail.HistoryMissingReason
+		}
+		bodyRows = []detailRow{{kind: detailRowMissingHistory, key: "missing-hist:" + item.Key(), text: sessionHistoryUnavailable(reason)}}
+	} else {
+		bodyRows = buildSessionDetailRows(a, s, item, paged)
+	}
+	rows := prependHeaderRow(item.Key(), hasBanner, headerFn, bodyRows)
+	a.renderDetailRowListAligned(c, s, item, scrollKey, scroll, rows, true)
 }
 
 func (a *App) renderQATruncatedNotice(c *ui.Context, s *pane, i Item, messageID string) {
@@ -286,12 +457,59 @@ func traceStatusColor(trace Trace, tokens *kitui.Tokens) ui.Color {
 	}
 }
 
-func detailWrap(c *ui.Context, padTop, padBot float32, fn func()) ui.Element {
-	return ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(padTop, 0, padBot, 0).Children(fn)
+func detailWrapAligned(c *ui.Context, center bool, padTop, padBot float32, fn func()) ui.Element {
+	if !center {
+		return ui.Column(c).FillWidth().MaxWidth(readerMaxW).Padding(padTop, 0, padBot, 0).Children(fn)
+	}
+	var inner ui.Element
+	ui.Column(c).FillWidth().AlignItems(ui.Center).Padding(padTop, 0, padBot, 0).Children(func() {
+		inner = ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(fn)
+	})
+	return inner
 }
 
 func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options) {
+	a.renderDetailRowAligned(c, s, i, r, mdOpts, false)
+}
+
+func (a *App) renderDetailRowAligned(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options, center bool) {
+	detailWrap := func(c *ui.Context, padTop, padBot float32, fn func()) ui.Element {
+		return detailWrapAligned(c, center, padTop, padBot, fn)
+	}
 	switch r.kind {
+	case detailRowHeader:
+		padTop := sp3
+		if r.hasBanner {
+			padTop = sp1
+		}
+		detailWrap(c, padTop, sp4, func() {
+			if r.headerFn != nil {
+				r.headerFn(c)
+			}
+		})
+	case detailRowLoadingSkeleton:
+		detailWrap(c, sp2, sp4, func() {
+			kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
+		})
+	case detailRowMissingHistory:
+		detailWrap(c, 0, sp4, func() {
+			if r.text != "" {
+				homeText(c, r.text, homeBody)
+				return
+			}
+			ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
+				ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
+				ui.Column(c).FillWidth().Gap(sp2).Children(func() {
+					row := ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2)
+					row.Children(func() {
+						kitui.KVRow(c, &tok.Tokens, "历史会话 ID", i.ID, true, func() {
+							hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
+						})
+					})
+					kitui.KVRow(c, &tok.Tokens, "来源 Agent", sessionSourceAgentDisplay(i), false, nil)
+				})
+			})
+		})
 	case detailRowDocChunk:
 		padBot := sp2 + 2
 		if r.last {
@@ -299,7 +517,9 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		} else if r.codeSplit {
 			padBot = sp1
 		}
-		kitui.MarkdownChunkRow(c, r.key, r.text, mdOpts, readerMaxW, padBot)
+		detailWrap(c, 0, padBot, func() {
+			markdown.View(c.Key(r.key), r.text, mdOpts)
+		})
 	case detailRowUnrecognized:
 		detailWrap(c, sp2, 0, func() { ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3) })
 	case detailRowTail:
@@ -385,7 +605,7 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 			}
 		}).Gap(sp2)
 	case detailRowQAReadPaths:
-		a.renderQAReadPathsRow(c, s, i, r)
+		a.renderQAReadPathsRow(c, s, i, r, center)
 	case detailRowTraceHeader:
 		t, padOut, bwBot := r.trace, sp2, float32(1)
 		if r.expanded {
@@ -467,6 +687,55 @@ func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpt
 		})
 	case detailRowSubagentCard:
 		detailWrap(c, 0, sp3, func() { a.renderSubagentCard(c, s, i, r.child) })
+	case detailRowRecallHit:
+		h := r.recallHit
+		title := sessionRecallHitTitle(h)
+		disabled := h.LifecycleState == "deleted" || (h.HitKind == "raw_qa" && strings.TrimSpace(h.SessionID) == "")
+		detailWrap(c, 0, sp1, func() {
+			btn := ui.ButtonBase(c.Key("session-recall-row-"+r.key)).Role(ui.RoleButton).Label(title).
+				Cursor(ui.CursorPointer).FillWidth().MinHeight(32).Padding(sp2, sp3).Gap(sp2).Radius(radius).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+			if disabled {
+				btn.Disabled(true).Background(ui.Transparent)
+			} else {
+				btn.Background(kitui.HoverColor(btn, "session-recall-bg-"+r.key, ui.Transparent, tok.Hover))
+			}
+			btn.Children(func() {
+				icoColor := tok.Text3
+				titleColor := tok.Text1
+				if disabled || h.LifecycleState == "superseded" {
+					icoColor = tok.Text4
+					titleColor = tok.Text3
+				}
+				ui.Icon(c, kitui.IconRecall).FontSize(13).TextColor(icoColor).Shrink(0)
+				ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
+				if h.LifecycleState == "superseded" {
+					ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
+				}
+				if !disabled {
+					chevColor := tok.Text3
+					if btn.Hovered() {
+						chevColor = tok.Accent
+					}
+					ui.Icon(c, kitui.IconChev).FontSize(11).TextColor(chevColor).Shrink(0)
+				}
+			}).OnClick(func() { a.openSessionRecallHit(s, h) })
+		})
+	case detailRowDocReadGroup:
+		padTop := sp2
+		if r.first {
+			padTop = 0
+		}
+		detailWrap(c, padTop, sp1, func() {
+			ui.Text(c, r.text).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).Padding(0, sp3).SingleLine()
+		})
+	case detailRowDocReadFile:
+		hlPath := ""
+		if s != nil {
+			hlPath = s.HighlightReadPath
+		}
+		detailWrap(c, 0, sp1, func() {
+			a.renderSessionFileRow(c, "session-doc-read-"+r.key, i.Dataset, r.filePath, hlPath)
+		})
 	case detailRowSessionFooter:
 		detailWrap(c, sp1, sp3, func() { a.sessionLoadMore(c, s, i) })
 	}
@@ -501,12 +770,12 @@ func qaReadPathsSummary(readPaths, _ []string, subagentPaths []string, truncated
 	return summary
 }
 
-func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, i Item, r detailRow) {
+func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, i Item, r detailRow, center bool) {
 	summary := qaReadPathsSummary(r.qaReadPaths, r.qaPostErrorPaths, r.qaSubagentPaths, r.qaTruncated)
-	detailWrap(c, 0, sp3, func() {
+	detailWrapAligned(c, center, 0, sp3, func() {
 		rpKey := r.toolKey
 		head := ui.ButtonBase(c.Key("qa-rp-toggle-"+rpKey)).Role(ui.RoleButton).Label(summary).
-			Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
+			Cursor(ui.CursorPointer).FillWidth().MinHeight(28).Padding(sp1, sp2).Gap(sp2).Radius(radius).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
 		head.Background(kitui.HoverColor(head, "qa-rp-head-"+rpKey, ui.Transparent, tok.Hover))
 		head.Children(func() {
 			ico := kitui.IconChev
@@ -524,7 +793,7 @@ func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, i Item, r detailRow) 
 		if !r.expanded {
 			return
 		}
-		ui.Column(c).FillWidth().Padding(sp1, 0, 0, sp4).Gap(2).Children(func() {
+		ui.Column(c).FillWidth().Padding(sp2, 0, sp1, 0).Gap(sp1).Children(func() {
 			directSeen := map[string]struct{}{}
 			for _, p := range r.qaReadPaths {
 				trimmed := strings.TrimSpace(p)
@@ -545,7 +814,7 @@ func (a *App) renderQAReadPathsRow(c *ui.Context, s *pane, i Item, r detailRow) 
 				}
 			}
 			if len(subOnly) > 0 {
-				ui.Text(c, "子会话读取").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).Padding(sp1, sp2, 0, sp2).SingleLine()
+				ui.Text(c, "子会话读取").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).Padding(sp2, sp3, sp1, sp3).SingleLine()
 				for _, p := range subOnly {
 					a.renderSessionFileRow(c, "qa-rp-s-"+rpKey+"-"+p, i.Dataset, p, s.HighlightReadPath)
 				}

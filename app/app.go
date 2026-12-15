@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -59,6 +60,9 @@ type pane struct {
 	HighlightReadPath              string
 	SessionTools                   bool
 	SessionSubagents               bool
+	SessionTab                     string
+	SessionTabKey                  string
+	SessionReadStartedAt           time.Time
 	SubagentParent                 *Item
 	SubagentParentPage             *SessionHistoryPage
 	SessionLoadMaxY                float32
@@ -75,31 +79,31 @@ type App struct {
 
 	readingInvalidators []namedReadingInvalidator
 
-	userProfiles          userProfilesState
-	layout                appLayoutState
-	projectUI             projectReadingState
-	docReads              map[string]*projectDocReadsState
-	settingsOrigin        *readingLocation
-	access                *settings.ProjectAccessState
-	commonEdit            commonEditorState
-	commonPage            commonKnowledgePageState
-	commonGeneration      uint64
-	ChooseProjectFolder   func() (string, error)
-	ChooseDiagnosticPath  func() (string, error)
-	OpenExistingAgent     func(string) error
-	OpenExternalURL       func(string) error
-	ApplyAppearanceSource func(string)
-	ReadOpenAtLoginFn     func() bool
-	SetOpenAtLoginFn      func(bool) error
-	ShowMainWindowFn      func()
-	OpenGlobalSearchFn    func()
-	HideTrayFlyoutFn      func()
-	SyncTrayIconFn        func()
-	QuitAppFn             func(stopServices bool)
-	RelaunchAppFn         func()
-	OnCheckForUpdatesFn   func()
-	appearance            appearanceState
-	desktopPrefs          desktopPreferencesState
+	userProfiles                 userProfilesState
+	layout                       appLayoutState
+	projectUI                    projectReadingState
+	docReads                     map[string]*projectDocReadsState
+	settingsOrigin               *readingLocation
+	access                       *settings.ProjectAccessState
+	commonEdit                   commonEditorState
+	commonPage                   commonKnowledgePageState
+	commonGeneration             uint64
+	ChooseProjectFolder          func() (string, error)
+	ChooseDiagnosticPath         func() (string, error)
+	OpenExistingAgent            func(string) error
+	OpenExternalURL              func(string) error
+	ApplyAppearanceSource        func(string)
+	ReadOpenAtLoginFn            func() bool
+	SetOpenAtLoginFn             func(bool) error
+	ShowMainWindowFn             func()
+	OpenGlobalSearchFn           func()
+	HideTrayFlyoutFn             func()
+	SyncTrayIconFn               func()
+	QuitAppFn                    func(stopServices bool)
+	RelaunchAppFn                func()
+	OnCheckForUpdatesFn          func()
+	appearance                   appearanceState
+	desktopPrefs                 desktopPreferencesState
 	updateCheck                  updateCheckState
 	diskUpdatePending            bool
 	overviewPendingAfterRecovery bool

@@ -36,7 +36,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	sameSelected := s.Selected != nil && s.Selected.Key() == i.Key() && matchesSessionItem(*s.Selected, i)
 	keepSessionTab := !human && sameSelected && i.Session != nil
 	if !keepSessionTab {
-		s.SourcePage, s.HighlightReadPath, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, "", false, false, 0
+		s.SourcePage, s.HighlightReadPath, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionLoadMaxY = nil, "", false, false, "", "", 0
 	}
 	s.SubagentParent, s.SubagentParentPage, s.History, s.SourceReturn, s.Error = nil, nil, nil, nil, ""
 	if !keepSessionTab {
@@ -45,13 +45,18 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
 	fence := a.captureReadFence(s, i.Key())
 	s.Reading = true
+	if i.Session != nil && !keepSessionTab {
+		s.SessionReadStartedAt = time.Now()
+	} else if i.Session == nil {
+		s.SessionReadStartedAt = time.Time{}
+	}
 	if !sameSelected || keyForReading("", *s.Selected, a.readingGeneration(s)) != keyForReading("", i, a.readingGeneration(s)) {
 		s.Selected = &i
 	}
 	update := a.Update
 	if update == nil {
 		cancel()
-		s.Reading = false
+		s.Reading, s.SessionReadStartedAt = false, time.Time{}
 		return
 	}
 	client := a.Client
@@ -81,7 +86,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			if !fence.valid(a, s) {
 				return
 			}
-			s.Reading = false
+			s.Reading, s.SessionReadStartedAt = false, time.Time{}
 			recalledSession := sessionMatchesRawRecall(s.RawRecall, &i)
 			if err != nil {
 				if recalledSession {
@@ -108,8 +113,11 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			if keepSessionTab {
 				s.Selected, s.SourcePage = &result, sessionPage
 				s.SessionSubagents = s.SessionSubagents && len(result.Subagents) > 0
+				if s.SessionTab != "" {
+					s.SessionTabKey = result.Key()
+				}
 			} else {
-				s.Selected, s.SourcePage, s.SessionSubagents = &result, sessionPage, false
+				s.Selected, s.SourcePage, s.SessionSubagents, s.SessionTab, s.SessionTabKey = &result, sessionPage, false, "", ""
 				if subagentDefaultTools(result, sessionPage) {
 					s.SessionTools = true
 				}
@@ -211,7 +219,7 @@ func (a *App) source(s *pane) {
 			}
 			s.History = append(s.History, original)
 			s.Selected, s.SubagentParent, s.SubagentParentPage = &i, nil, nil
-			s.SourcePage, s.SessionTools, s.SessionSubagents = sessionPage, subagentDefaultTools(i, sessionPage), false
+			s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionReadStartedAt = sessionPage, subagentDefaultTools(i, sessionPage), false, "", "", time.Time{}
 			if len(sourceEntryIDSet(original)) > 0 {
 				s.RevealItem = "__source_anchor__"
 			}

@@ -23,18 +23,18 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 	if child.ParentTitle == "" && parent.ID != "" {
 		child.ParentTitle = sessionReadableParentTitle(parent)
 	}
-	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionLoadMaxY = nil, false, false, 0
+	s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionLoadMaxY = nil, false, false, "", "", 0
 	cancelPaneRead(s)
 	client := a.Client
 	control, hasControl := a.accessClient()
 	if !hasControl && client.Config.ServiceURL == "" && child.Detail != nil {
 		result, sessionPage := sessionItemFromHistoryPage(child, SessionHistoryPage{SessionDetail: *child.Detail, Paging: true, Limit: 20, ParentLabel: child.ParentTitle})
-		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, ""
+		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.SessionReadStartedAt, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, time.Time{}, ""
 		return
 	}
 	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
 	fence := a.captureReadFence(s, child.Key())
-	s.Reading, s.Error, s.Selected = true, "", &child
+	s.Reading, s.SessionReadStartedAt, s.Error, s.Selected = true, time.Now(), "", &child
 	go func() {
 		defer cancel()
 		result, sessionPage, err := fetchSessionHistoryPage(ctx, control, hasControl, client, child)
@@ -42,14 +42,14 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 			if !fence.valid(a, s) {
 				return
 			}
-			s.Reading = false
+			s.Reading, s.SessionReadStartedAt = false, time.Time{}
 			if err != nil {
 				s.Error = err.Error()
 				a.handleReadingFailure(child, err)
 				return
 			}
 			result.ParentTitle = orDefault(result.ParentTitle, child.ParentTitle)
-			s.Selected, s.SourcePage, s.SessionSubagents, s.SessionTools = &result, sessionPage, false, subagentDefaultTools(result, sessionPage)
+			s.Selected, s.SourcePage, s.SessionSubagents, s.SessionTools, s.SessionTab, s.SessionTabKey = &result, sessionPage, false, subagentDefaultTools(result, sessionPage), "", ""
 		})
 	}()
 }
@@ -63,8 +63,8 @@ func (a *App) returnToParentSession(s *pane) {
 		s.readRequest++
 		parent, page := *s.SubagentParent, s.SubagentParentPage
 		s.SubagentParent, s.SubagentParentPage = nil, nil
-		s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents = &parent, page, false, len(parent.Subagents) > 0
-		s.SessionLoadMaxY, s.Error, s.Reading = 0, "", false
+		s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = &parent, page, false, len(parent.Subagents) > 0, "", ""
+		s.SessionLoadMaxY, s.SessionReadStartedAt, s.Error, s.Reading = 0, time.Time{}, "", false
 		return
 	}
 	if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ParentSessionID == "" {

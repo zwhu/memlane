@@ -36,6 +36,14 @@ func projectDisplayTitle(i Item) string {
 	return itemPresentation(i).DisplayTitle
 }
 
+func projectGlobalScrollBody(c *ui.Context, key string, scroll *ui.ScrollState, hasBanner bool, content func()) {
+	topPad := sp6
+	if hasBanner {
+		topPad = sp4
+	}
+	detailScrollBody(c, key, scroll, topPad, content)
+}
+
 func (a *App) projectDetail(c *ui.Context, s *pane) {
 	ui.Column(c.Key("project-detail-panel")).Grow(1).MinWidth(0).MinHeight(0).Background(tok.Bg).Children(func() {
 		if s.Selected == nil {
@@ -61,10 +69,8 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		i := s.Selected
 		key, paged := i.Key(), i.Detail != nil && sessionHistoryFor(s, *i) != nil
 		scrollKey := key
-		if i.Session != nil && s.SessionSubagents && len(i.Subagents) > 0 {
-			scrollKey += "/subagents"
-		} else if i.Session != nil && s.SessionTools {
-			scrollKey += "/tools"
+		if i.Session != nil {
+			scrollKey = sessionDetailScrollKey(s, *i)
 		}
 		scroll := projectDetailScroll(s, scrollKey)
 		if a.motionRuns.docScrollKey != key {
@@ -74,63 +80,62 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 		bodyLoading := !i.BodyLoaded && i.Detail == nil && i.Preview == "" && i.Body == "" && s.Reading
 		previewOnly := a.kind == "知识" && i.Document != nil && !i.BodyLoaded && s.Reading
 		bodyState := scrollKey + ":ready"
-		if bodyLoading || previewOnly {
+		if i.Session == nil && (bodyLoading || previewOnly) {
 			bodyState = scrollKey + ":loading"
 		}
 		if a.motionRuns.docBodyKey != bodyState {
 			a.motionRuns.docBodyKey = bodyState
-			if !bodyLoading && !previewOnly {
+			if i.Session != nil || (!bodyLoading && !previewOnly) {
 				a.motionRuns.docBodyFade++
 			}
 		}
 		if !bodyLoading && paged {
 			a.checkSessionAutoLoad(s, *i, scroll)
 		}
-		detailHeaderContainer(c, "project-detail-header", paged || scroll.Y > 2, func() {
-			a.projectDetailHeader(c, s, i, paged)
+		hasBanner := headerHasBanner(s, *i)
+		renderHeader := func(hc *ui.Context) {
+			a.projectDetailHeader(hc, s, i, paged)
 			if i.BodyTruncated {
-				homeText(c, "正文超过 8 MiB，已截断显示", homeMeta)
+				homeText(hc, "正文超过 8 MiB，已截断显示", homeMeta)
 			}
-		})
-		bodyHost := ui.Column(c.Key(fmt.Sprintf("project-detail-body-%d", a.motionRuns.docBodyFade))).Grow(1).MinHeight(0).FillWidth()
-		if !bodyLoading && !previewOnly {
-			a.poseEnter.ContentFade(c, bodyHost, "detail-body", a.motionRuns.docBodyFade)
 		}
-		bodyHost.Children(func() {
+		ui.Column(c.Key("project-detail-body")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 			switch {
+			case i.Session != nil:
+				var bodyRows []detailRow
+				if sessionHistoryMissing(*i) && !(paged && activeSessionTab(s, *i) == sessionTabSubagents && len(i.Subagents) > 0) {
+					bodyRows = []detailRow{{kind: detailRowMissingHistory, key: "missing-hist:" + key}}
+					if hasDetailTail(*i) {
+						bodyRows = append(bodyRows, detailRow{kind: detailRowTail, key: "tail:" + key})
+					}
+				} else {
+					bodyRows = buildSessionDetailRows(a, s, *i, paged)
+				}
+				a.renderDetailRowList(c, s, *i, scrollKey, scroll, prependHeaderRow(key, hasBanner, renderHeader, bodyRows))
 			case bodyLoading:
-				ui.Column(c).Grow(1).FillWidth().Padding(sp3, sp10, sp8, sp10).Children(func() {
-					ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(func() { kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false) })
+				projectGlobalScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, hasBanner, func() {
+					renderHeader(c)
+					kitui.SkeletonGroup(c, &tok.Tokens, 3, 2, false, false)
 				})
-			case sessionHistoryMissing(*i) && !(paged && s.SessionSubagents && len(i.Subagents) > 0):
-				detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp4, func() {
-					ui.Column(c).FillWidth().Padding(sp4).Gap(sp3).Radius(radius).Background(tok.Fill1).Border(1, tok.Border).Children(func() {
-						ui.Text(c, "未找到对应原始会话原文（可能已过期或未留存）").Font(fontUI).FontSize(fsBody).FontWeight(550).TextColor(tok.Text1).LineHeight(1.5)
-						ui.Column(c).FillWidth().Gap(sp2).Children(func() {
-							row := ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(sp2)
-							row.Children(func() {
-								kitui.KVRow(c, &tok.Tokens, "历史会话 ID", i.ID, true, func() {
-									hoverCopyAction(c, row, "复制历史会话 ID", func() { c.WriteClipboard(i.ID); a.copyFeedback("历史会话 ID") })
-								})
-							})
-							kitui.KVRow(c, &tok.Tokens, "来源 Agent", sessionSourceAgentDisplay(*i), false, nil)
-						})
-					})
-					a.projectDetailTail(c, s, i)
-				})
-			case i.Detail != nil:
-				a.renderDetailRowList(c, s, *i, scrollKey, scroll, buildSessionDetailRows(a, s, *i, paged))
 			default:
 				p := itemPresentation(*i)
 				if shouldVirtualizeMarkdown(p.VisibleBody) {
-					a.renderDetailRowList(c, s, *i, scrollKey, scroll, buildDocumentDetailRows(a, *i, p))
+					bodyRows := buildDocumentDetailRows(a, *i, p)
+					a.renderDetailRowList(c, s, *i, scrollKey, scroll, prependHeaderRow(key, hasBanner, renderHeader, bodyRows))
 				} else {
-					detailScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, sp3, func() {
-						markdown.View(c.Key("body-"+key), p.VisibleBody, a.v4MarkdownOptions(fsReading))
-						if p.Unrecognized {
-							ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
+					projectGlobalScrollBody(c, "project-detail-scroll-"+scrollKey, scroll, hasBanner, func() {
+						renderHeader(c)
+						fadeHost := ui.Column(c.Key(fmt.Sprintf("project-detail-md-fade-%d", a.motionRuns.docBodyFade))).FillWidth().Gap(sp4)
+						if !previewOnly {
+							a.poseEnter.ContentFade(c, fadeHost, "detail-body", a.motionRuns.docBodyFade)
 						}
-						a.projectDetailTail(c, s, i)
+						fadeHost.Children(func() {
+							markdown.View(c.Key("body-"+key), p.VisibleBody, a.v4MarkdownOptions(fsReading))
+							if p.Unrecognized {
+								ui.Text(c, "原文格式未识别，保留原文").FontSize(fsCaption).TextColor(tok.Text3)
+							}
+							a.projectDetailTail(c, s, i)
+						})
 					})
 				}
 			}
@@ -270,73 +275,79 @@ func (a *App) deleteProjectRawSession(s *pane, target Item) {
 
 func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 	key := i.Key()
-	if sourceSession(s) {
-		a.sourceContext(c, s)
-	}
-	a.subagentContext(c, s, *i)
-	detailToolbarRow(c, "项目内容工具栏", func() {
-		agentLogo(c, recentAgentIcon(*i), 18)
-		status := sessionSourceAgentDisplay(*i)
-		if p, ok := a.current(); ok && p.Name != "" {
-			status += " · " + p.Name
-		}
-		status += " · " + displayDate(i.Date)
-		row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(4)
-		row.Children(func() {
-			homeText(c, status, homeBody).SingleLine()
-			if i.Session != nil {
-				if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
-					v4NeutralChip(c, label, "记录类型："+label)
+	ui.Column(c).FillWidth().Gap(sp3).Children(func() {
+		if headerHasBanner(s, *i) {
+			ui.Column(c).FillWidth().Gap(sp3).Margin(0, 0, sp1, 0).Children(func() {
+				if sourceSession(s) {
+					a.sourceContext(c, s)
 				}
+				a.subagentContext(c, s, *i)
+			})
+		}
+		detailToolbarRow(c, "项目内容工具栏", func() {
+			agentLogo(c, recentAgentIcon(*i), 18)
+			status := sessionSourceAgentDisplay(*i)
+			if p, ok := a.current(); ok && p.Name != "" {
+				status += " · " + p.Name
 			}
-			hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(sessionCopyBody(s, *i)); a.copyFeedback("内容") }).Disabled(!(i.BodyLoaded || i.Detail != nil || i.Preview != ""))
+			status += " · " + displayDate(i.Date)
+			row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(sp1)
+			row.Children(func() {
+				homeText(c, status, homeBody).SingleLine()
+				if i.Session != nil {
+					if label := codexAuxiliaryLabel(i.Session.AuxiliaryKind); label != "" {
+						v4NeutralChip(c, label, "记录类型："+label)
+					}
+				}
+				hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(sessionCopyBody(s, *i)); a.copyFeedback("内容") }).Disabled(!(i.BodyLoaded || i.Detail != nil || i.Preview != ""))
+			})
+			knowledgeRecallLabel(c, *i)
+			knowledgeBasisTag(c, *i)
+			ui.Spacer(c)
+			a.renderInfoPopoverAnchor(c, key, *i)
+			startDelete := func() {
+				itemCopy := *i
+				a.projectUI.InfoOpen, a.projectUI.DeleteTarget, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = false, &itemCopy, "", ""
+			}
+			if i.Kind == "知识" && i.Document != nil && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
+				kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, startDelete).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
+			}
+			if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" && i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
+				kitui.DangerOutlineButton(c, &tok.Tokens, "清除原文", true, startDelete).Disabled(a.projectUI.DeleteBusy)
+			}
 		})
-		knowledgeRecallLabel(c, *i)
-		knowledgeBasisTag(c, *i)
-		ui.Spacer(c)
-		a.renderInfoPopoverAnchor(c, key, *i)
-		startDelete := func() {
-			itemCopy := *i
-			a.projectUI.InfoOpen, a.projectUI.DeleteTarget, a.projectUI.DeleteError, a.projectUI.ArchiveCleanup = false, &itemCopy, "", ""
+		if title := projectDisplayTitle(*i); title != "" {
+			ui.Column(c).FillWidth().Gap(sp1).Children(func() {
+				t := homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0)
+				if !a.projectUI.Expanded[key] {
+					t.MaxLines(3)
+				}
+				if i.Session != nil {
+					if idLabel := itemSessionIdentity(*i); idLabel != title {
+						homeText(c, idLabel, homeMeta)
+					}
+				}
+				if len([]rune(title)) > 80 {
+					label := "展开完整标题"
+					if a.projectUI.Expanded[key] {
+						label = "收起标题"
+					}
+					projectLink(c, label, func() {
+						if a.projectUI.Expanded == nil {
+							a.projectUI.Expanded = map[string]bool{}
+						}
+						a.projectUI.Expanded[key] = !a.projectUI.Expanded[key]
+					})
+				}
+			})
 		}
-		if i.Kind == "知识" && i.Document != nil && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			kitui.DangerOutlineButton(c, &tok.Tokens, "删除", true, startDelete).Label("删除记忆").Disabled(a.projectUI.DeleteBusy)
+		if s.Error != "" {
+			homeText(c, "内容未刷新 · "+s.Error, homeMeta)
 		}
-		if p, ok := a.current(); ok && api.SameDataset(p.Dataset, i.Dataset) && p.ID != "" && i.Session != nil && i.Session.ArchiveBacked && a.Config.ProjectControl != nil && i.ReadingState != "unavailable" {
-			kitui.DangerOutlineButton(c, &tok.Tokens, "清除原文", true, startDelete).Disabled(a.projectUI.DeleteBusy)
+		if (paged && (!sessionHistoryMissing(*i) || len(i.Subagents) > 0)) || (i.Session != nil && i.Detail == nil && s.Reading) {
+			a.sessionHistoryControls(c, s, *i)
 		}
 	})
-	if title := projectDisplayTitle(*i); title != "" {
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			t := homeText(c, title, homeHeading).FontSize(fsTitle).LineHeight(1.35).MinWidth(0)
-			if !a.projectUI.Expanded[key] {
-				t.MaxLines(3)
-			}
-			if i.Session != nil {
-				if idLabel := itemSessionIdentity(*i); idLabel != title {
-					homeText(c, idLabel, homeMeta)
-				}
-			}
-			if len([]rune(title)) > 80 {
-				label := "展开完整标题"
-				if a.projectUI.Expanded[key] {
-					label = "收起标题"
-				}
-				projectLink(c, label, func() {
-					if a.projectUI.Expanded == nil {
-						a.projectUI.Expanded = map[string]bool{}
-					}
-					a.projectUI.Expanded[key] = !a.projectUI.Expanded[key]
-				})
-			}
-		})
-	}
-	if s.Error != "" {
-		homeText(c, "内容未刷新 · "+s.Error, homeMeta)
-	}
-	if paged && (!sessionHistoryMissing(*i) || len(i.Subagents) > 0) {
-		a.sessionHistoryControls(c, s, *i)
-	}
 }
 
 func knowledgeRecallUsageLines(st *KnowledgeRecallStats) (string, string, bool) {
