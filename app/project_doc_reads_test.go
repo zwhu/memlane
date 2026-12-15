@@ -36,6 +36,12 @@ func TestDocIdentityNameAndDir(t *testing.T) {
 	if got := middleEllipsisPath("a/b/c/d/e/f/g/h/very-long-directory-segment", 24); !strings.Contains(got, "…") || len([]rune(got)) > 24 {
 		t.Fatalf("middleEllipsisPath did not elide middle cleanly: %q", got)
 	}
+	if got := fitPrefixSegments("verify-continuous-scenarios/", 24); got == "…/" || !strings.Contains(got, "verify") || !strings.Contains(got, "scenarios/") {
+		t.Fatalf("fitPrefixSegments single long seg lost identity: %q", got)
+	}
+	if got := fitPrefixSegments("a/b/verify-continuous-scenarios/", 22); got == "…/" || !strings.HasPrefix(got, "…/") || !strings.Contains(got, "verify") || !strings.Contains(got, "scenarios/") {
+		t.Fatalf("fitPrefixSegments multi-seg long tail lost identity: %q", got)
+	}
 }
 
 func TestSortDocReadMatrixItemsDescAndAsc(t *testing.T) {
@@ -697,19 +703,28 @@ func TestDocReadsL1LongFilenameNoOverlapAndCountRightAligned(t *testing.T) {
 		Dirs: []api.ProjectDocReadDir{
 			{Path: "docs", Sessions30d: 9, DailySessions: daily},
 			{Path: "docs/engineering", Sessions30d: 9, DailySessions: daily},
+			{Path: ".agents/skills", Sessions30d: 5, DailySessions: daily},
 		},
 		Items: []api.ProjectDocReadItem{
 			{Path: "AGENTS.md", ExistsOnDisk: true, Sessions30d: 45, DailySessions: daily},
+			{Path: ".agents/skills/verify-continuous-scenarios/SKILL.md", ExistsOnDisk: true, Sessions30d: 5, DailySessions: daily},
+			{Path: ".agents/skills/plan-change-impact/SKILL.md", ExistsOnDisk: true, Sessions30d: 3, DailySessions: daily},
 			{Path: "docs/a.md", ExistsOnDisk: true, Sessions30d: 2, DailySessions: daily},
 			{Path: "docs/engineering/runtime-package-cleanup-incident-20261111.md", ExistsOnDisk: false, Sessions30d: 9, DailySessions: daily},
 			{Path: "docs/engineering/workflow.md", ExistsOnDisk: true, Sessions30d: 7, DailySessions: daily},
 		},
 	}
-	st.TreeOpen = map[string]string{"": "all", "docs": "full", "docs/engineering": "full"}
+	st.TreeOpen = map[string]string{"": "all", "docs": "full", "docs/engineering": "full", ".agents/skills": "full"}
 	st.TreeUserTouched = true
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
+	if tt.HasText("…/") {
+		t.Fatalf("expanded .agents/skills/ rendered anonymous '…/' prefix; texts=%v", tt.Texts())
+	}
+	if !tt.HasText("verify-continuous-scenarios/") && !tt.HasText("verify-") {
+		t.Fatalf("expanded .agents/skills/ lost verify-continuous-scenarios prefix; texts=%v", tt.Texts())
+	}
 	// Check that no rendered text in the long filename row intrudes into the heatmap strip (starts at 11-16 tick X).
 	tickRect, ok := tt.Find("11-16")
 	if !ok {

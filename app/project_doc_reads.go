@@ -1062,14 +1062,23 @@ func (a *App) renderDocReadsL1(c *ui.Context, p Project, st *projectDocReadsStat
 							if isZero {
 								nameColor, nameWeight = tok.Text2, 400
 							}
-							maxNameRunes := max(18, 34-r.Depth*2)
+							lineBudget := max(22, 36-r.Depth*2)
 							if n.Item != nil && !n.Item.ExistsOnDisk {
-								maxNameRunes = max(14, maxNameRunes-7)
+								lineBudget = max(16, lineBudget-7)
 							}
-							nameDisplay := middleEllipsisPath(n.Name, maxNameRunes)
+							nameDisplay := n.Name
+							preDisplay := ""
+							if n.Pre == "" {
+								nameDisplay = middleEllipsisPath(n.Name, lineBudget)
+							} else {
+								if len([]rune(n.Name)) > lineBudget-10 {
+									nameDisplay = middleEllipsisPath(n.Name, max(14, lineBudget-10))
+								}
+								preBudget := max(10, lineBudget-len([]rune(nameDisplay)))
+								preDisplay = fitPrefixSegments(n.Pre, preBudget)
+							}
 							ui.Row(c).Grow(1).MinWidth(0).Clip().FillHeight().Padding(0, 0, 0, indent+18).AlignItems(ui.Center).Gap(0).Tooltip(filePath).Children(func() {
-								if n.Pre != "" {
-									preDisplay := fitPrefixSegments(n.Pre, max(8, 22-r.Depth*2))
+								if preDisplay != "" {
 									ui.Text(c, preDisplay).Font(fontMono).FontSize(12.5).FontWeight(400).TextColor(tok.Text3).SingleLine().Shrink(20).MinWidth(0)
 								}
 								ui.Text(c, nameDisplay).Font(fontMono).FontSize(12.5).FontWeight(nameWeight).TextColor(nameColor).SingleLine().Shrink(1).MinWidth(0)
@@ -1232,11 +1241,11 @@ func (a *App) renderDocReadsL2(c *ui.Context, p Project, st *projectDocReadsStat
 
 					// Single-line meta (NO KPI boxes; bold session count matching Opus V4 .fd-meta b)
 					ui.Row(c).FillWidth().Padding(0, 0, sp4, 0).BorderWidth(0, 0, 1, 0).BorderColor(tok.Border).AlignItems(ui.Center).Gap(0).Children(func() {
-						ui.Text(c, fmt.Sprintf("近 %d 天被 ", rangeDays)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
-						ui.Text(c, fmt.Sprintf("%d", sessionsCount)).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1).FontFeatures("tnum").SingleLine()
-						ui.Text(c, " 场会话读取").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
+						ui.Text(c, fmt.Sprintf("近 %d 天被", rangeDays)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
+						ui.Text(c, fmt.Sprintf("%d", sessionsCount)).Font(fontUI).FontSize(fsFootnote).FontWeight(600).TextColor(tok.Text1).FontFeatures("tnum").Padding(0, 3).SingleLine()
+						ui.Text(c, "场会话读取").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).SingleLine()
 						if lastRead != "" {
-							ui.Text(c, " · ").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text4).SingleLine()
+							ui.Text(c, "·").Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text4).Padding(0, 5).SingleLine()
 							ui.Text(c, "最近一次 "+displayDate(lastRead)).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(tok.Text3).FontFeatures("tnum").SingleLine()
 						}
 					})

@@ -489,17 +489,30 @@ func fitPrefixSegments(pre string, maxRunes int) string {
 	if pre == "" || len([]rune(pre)) <= maxRunes {
 		return pre
 	}
-	segs := strings.Split(strings.Trim(pre, "/"), "/")
+	rawSegs := strings.Split(strings.Trim(pre, "/"), "/")
+	segs := make([]string, 0, len(rawSegs))
+	for _, s := range rawSegs {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) == 0 {
+		return ""
+	}
 	out := ""
 	for i := len(segs) - 1; i >= 0; i-- {
-		if segs[i] == "" {
-			continue
-		}
 		cand := segs[i] + "/" + out
 		if len([]rune("…/"+cand)) > maxRunes {
 			break
 		}
 		out = cand
+	}
+	if out == "" {
+		lastSeg := segs[len(segs)-1]
+		if len(segs) == 1 {
+			return middleEllipsisPath(lastSeg, max(6, maxRunes-1)) + "/"
+		}
+		return "…/" + middleEllipsisPath(lastSeg, max(6, maxRunes-3)) + "/"
 	}
 	return "…/" + out
 }
