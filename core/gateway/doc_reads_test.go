@@ -606,3 +606,30 @@ func TestDocReads91DayBucketsSessionsEndpointAndRecallsRecorded(t *testing.T) {
 		t.Fatalf("UUID-only title not humanized: %q", titlesBySID["11111111-2222-3333-4444-555555555555"])
 	}
 }
+
+func TestDocReadsProjectDocsCancelledContextNoCachePoison(t *testing.T) {
+	repoDir := t.TempDir()
+	must(t, os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# agents\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "UNREAD.md"), []byte("# unread\n"), 0o644))
+	s, _ := seedDocReadsTestEnv(t, repoDir)
+
+	// 1. Call projectDocs with an already-cancelled context (simulating a cancelled L2 request).
+	cancelledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, _ = s.docReads.projectDocs(cancelledCtx, "ds-doc", []string{repoDir})
+
+	// 2. Subsequent normal L1 /doc-reads must NOT see a poisoned empty/truncated disk cache.
+	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads", "", http.StatusOK)
+	if resp.DiskTruncated {
+		t.Fatalf("expected disk_truncated=false after cancelled projectDocs call, got true")
+	}
+	byPath := make(map[string]docReadItem, len(resp.Items))
+	for _, it := range resp.Items {
+		byPath[it.Path] = it
+	}
+	for _, want := range []string{"AGENTS.md", "UNREAD.md"} {
+		if it, ok := byPath[want]; !ok || !it.ExistsOnDisk {
+			t.Fatalf("expected %s exists_on_disk=true after cancelled ctx, got ok=%v item=%+v", want, ok, it)
+		}
+	}
+}

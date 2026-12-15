@@ -551,10 +551,10 @@ func (s *Server) start(addr string) (string, *loopback, error) {
 				s.historyBgActive.Add(-1)
 				s.historyBgWG.Done()
 			}()
+			_, _ = s.ensureSessionRecallTrackingStartedAt(bgCtx)
 			if _, err := s.runTraceReadPathsBackfillOnce(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("gateway trace read_paths backfill: %s", sanitizeError(err))
 			}
-			_, _ = s.ensureSessionRecallTrackingStartedAt(bgCtx)
 		}()
 	}
 	go func() {
