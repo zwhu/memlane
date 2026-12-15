@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,12 @@ type sessionRecallHit struct {
 	AdoptionStatus string `json:"adoption_status"`
 	RecalledAt     string `json:"recalled_at,omitempty"`
 	Channel        string `json:"channel,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	EntryID        string `json:"entry_id,omitempty"`
+	MessageID      string `json:"message_id,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	AgentID        string `json:"agent_id,omitempty"`
+	ArchiveID      string `json:"archive_id,omitempty"`
 }
 
 type sessionHistoryResult struct {
@@ -145,24 +152,55 @@ func adoptionStatusRank(status string) int {
 }
 
 func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessionRecallHit, error) {
-	if strings.TrimSpace(sess.SessionID) == "" || strings.TrimSpace(sess.AgentID) == "" {
+	if strings.TrimSpace(sess.SessionID) == "" || strings.TrimSpace(sess.AgentID) == "" || strings.TrimSpace(sess.DatasetID) == "" {
 		return nil, nil
 	}
+	var commonDS string
+	_ = tx.QueryRowContext(ctx, `SELECT coalesce(dataset_id,'') FROM projects WHERE kind='common' AND status='active' AND is_protected=0 LIMIT 1`).Scan(&commonDS)
+	sessDSKey := domain.CatalogIdentityKey(sess.DatasetID)
+	commonDSKey := domain.CatalogIdentityKey(commonDS)
+	canonicalAllowedDS := func(raw string) (string, bool) {
+		k := domain.CatalogIdentityKey(raw)
+		if k == "" {
+			return "", false
+		}
+		if k == sessDSKey {
+			return sess.DatasetID, true
+		}
+		if commonDSKey != "" && k == commonDSKey {
+			return commonDS, true
+		}
+		return "", false
+	}
+
 	type eventRow struct {
+		id          string
 		payloadJSON string
 		createdAt   string
 	}
-	rows, err := readRows(ctx, tx, `SELECT payload_json,created_at FROM ops_records
-		WHERE kind='recall_event' AND (scope_id=?1 OR scope_id='') AND subject_id=?2
+	// Two UNION ALL branches with explicit ref_id<>'' ensure SQLite uses
+	// idx_ops_records_identity (kind, scope_id, subject_id) on both branches
+	// without scanning unrelated recall_events or building a TEMP B-TREE.
+	rows, err := readRows(ctx, tx, `SELECT id,payload_json,created_at FROM ops_records
+		WHERE kind='recall_event' AND scope_id=?1 AND subject_id=?2 AND ref_id<>''
 		AND json_extract(payload_json,'$.session_id')=?3
-		ORDER BY created_at ASC, id ASC`, []any{sess.DatasetID, sess.AgentID, sess.SessionID}, func(row rowScanner) (eventRow, error) {
+		UNION ALL
+		SELECT id,payload_json,created_at FROM ops_records
+		WHERE kind='recall_event' AND scope_id='' AND subject_id=?2 AND ref_id<>''
+		AND json_extract(payload_json,'$.session_id')=?3`, []any{sess.DatasetID, sess.AgentID, sess.SessionID}, func(row rowScanner) (eventRow, error) {
 		var r eventRow
-		err := row.Scan(&r.payloadJSON, &r.createdAt)
+		err := row.Scan(&r.id, &r.payloadJSON, &r.createdAt)
 		return r, err
 	})
 	if err != nil || len(rows) == 0 {
 		return nil, err
 	}
+	slices.SortFunc(rows, func(a, b eventRow) int {
+		if cmp := strings.Compare(a.createdAt, b.createdAt); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.id, b.id)
+	})
 	var out []sessionRecallHit
 	index := map[[2]string]int{}
 	for _, r := range rows {
@@ -179,7 +217,7 @@ func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessio
 		if json.Unmarshal([]byte(r.payloadJSON), &payload) != nil {
 			continue
 		}
-		if uid := strings.TrimSpace(payload.UserID); uid != "" && sess.UserID != "" && uid != sess.UserID {
+		if uid := strings.TrimSpace(payload.UserID); uid != "" && sess.UserID != "" && uid != sess.UserID && uid != domain.HistoryLocalUserID {
 			continue
 		}
 		reads := make(map[string]bool, len(payload.AdoptedReads))
@@ -191,8 +229,9 @@ func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessio
 			edits[id] = true
 		}
 		for _, h := range payload.Hits {
-			ds, doc := strings.TrimSpace(h.DatasetID), strings.TrimSpace(h.DocumentID)
-			if ds == "" || doc == "" {
+			ds, ok := canonicalAllowedDS(strings.TrimSpace(h.DatasetID))
+			doc := strings.TrimSpace(h.DocumentID)
+			if !ok || doc == "" {
 				continue
 			}
 			status := "none"
@@ -202,7 +241,7 @@ func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessio
 				status = "read"
 			}
 			key := [2]string{ds, doc}
-			if idx, ok := index[key]; ok {
+			if idx, exists := index[key]; exists {
 				if adoptionStatusRank(status) > adoptionStatusRank(out[idx].AdoptionStatus) {
 					out[idx].AdoptionStatus = status
 				}
@@ -233,24 +272,35 @@ func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessio
 		return nil, nil
 	}
 	byDataset := map[string][]string{}
+	var rawQAWanted [][2]string
 	for _, hit := range out {
 		if hit.HitKind == "memory" {
 			byDataset[hit.DatasetID] = append(byDataset[hit.DatasetID], hit.DocumentID)
+		} else if entryID, ok := strings.CutPrefix(hit.DocumentID, "rawqa:"); ok && entryID != "" {
+			rawQAWanted = append(rawQAWanted, [2]string{hit.DatasetID, entryID})
 		}
 	}
+	foundMem := map[[2]string]bool{}
 	for ds, ids := range byDataset {
 		rawIDs, _ := json.Marshal(ids)
-		memRows, err := tx.QueryContext(ctx, `SELECT id,title,lifecycle_state FROM memories
-			WHERE dataset_id=? AND id IN (SELECT value FROM json_each(?))`, ds, string(rawIDs))
+		memRows, err := tx.QueryContext(ctx, `SELECT m.id,m.title,m.lifecycle_state FROM memories m
+			JOIN projects p ON p.dataset_id=m.dataset_id AND p.status='active' AND p.is_protected=0
+			WHERE m.dataset_id=? AND m.id IN (SELECT value FROM json_each(?))`, ds, string(rawIDs))
 		if err != nil {
 			return nil, err
 		}
 		for memRows.Next() {
 			var id, title, state string
 			if memRows.Scan(&id, &title, &state) == nil {
-				if idx, ok := index[[2]string{ds, id}]; ok {
-					out[idx].Title = title
+				key := [2]string{ds, id}
+				foundMem[key] = true
+				if idx, ok := index[key]; ok {
 					out[idx].LifecycleState = state
+					if state == "deleted" {
+						out[idx].Title = ""
+					} else {
+						out[idx].Title = title
+					}
 				}
 			}
 		}
@@ -258,6 +308,60 @@ func loadSessionRecalls(ctx context.Context, tx *sql.Tx, sess rawItem) ([]sessio
 		memRows.Close()
 		if memErr != nil {
 			return nil, memErr
+		}
+	}
+	for i := range out {
+		if out[i].HitKind == "memory" && !foundMem[[2]string{out[i].DatasetID, out[i].DocumentID}] {
+			out[i].Title = ""
+			out[i].LifecycleState = "deleted"
+		}
+	}
+	if len(rawQAWanted) > 0 {
+		encoded, err := json.Marshal(rawQAWanted)
+		if err != nil {
+			return nil, err
+		}
+		qaRows, err := tx.QueryContext(ctx, `WITH wanted AS (
+				SELECT json_extract(value,'$[0]') dataset_id,json_extract(value,'$[1]') entry_id FROM json_each(?)
+			), ranked AS (
+				SELECT w.dataset_id,w.entry_id,m.session_id,
+					coalesce(nullif(json_extract(m.meta_json,'$.message_id'),''),m.entry_id) AS message_id,
+					m.user_id,m.agent_id,cast(m.row_id AS TEXT) AS archive_id,
+					row_number() OVER (PARTITION BY w.dataset_id,w.entry_id ORDER BY m.updated_at DESC,m.row_id DESC) AS rank
+				FROM wanted w
+				JOIN messages m ON m.dataset_id=w.dataset_id AND m.entry_id=w.entry_id
+				JOIN projects p ON p.dataset_id=m.dataset_id AND p.status='active' AND p.is_protected=0
+				WHERE m.kind='capture_qa' AND m.archive_state='available' AND m.session_id<>''
+			)
+			SELECT dataset_id,entry_id,session_id,message_id,user_id,agent_id,archive_id
+			FROM ranked WHERE rank=1`, string(encoded))
+		if err != nil {
+			return nil, err
+		}
+		for qaRows.Next() {
+			var ds, entryID, sid, msgID, uid, aid, archID string
+			if qaRows.Scan(&ds, &entryID, &sid, &msgID, &uid, &aid, &archID) == nil {
+				key := [2]string{ds, "rawqa:" + entryID}
+				if idx, ok := index[key]; ok {
+					out[idx].SessionID = sid
+					out[idx].EntryID = entryID
+					out[idx].MessageID = msgID
+					out[idx].UserID = uid
+					out[idx].AgentID = aid
+					out[idx].ArchiveID = archID
+					out[idx].LifecycleState = "active"
+				}
+			}
+		}
+		qaErr := qaRows.Err()
+		qaRows.Close()
+		if qaErr != nil {
+			return nil, qaErr
+		}
+	}
+	for i := range out {
+		if out[i].HitKind == "raw_qa" && out[i].SessionID == "" {
+			out[i].LifecycleState = "deleted"
 		}
 	}
 	return out, nil

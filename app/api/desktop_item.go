@@ -61,6 +61,12 @@ type SessionRecallHit struct {
 	AdoptionStatus string `json:"adoption_status"`
 	RecalledAt     string `json:"recalled_at,omitempty"`
 	Channel        string `json:"channel,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	EntryID        string `json:"entry_id,omitempty"`
+	MessageID      string `json:"message_id,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	AgentID        string `json:"agent_id,omitempty"`
+	ArchiveID      string `json:"archive_id,omitempty"`
 }
 
 type SessionDetail struct {
@@ -108,6 +114,7 @@ type KnowledgeRecallStats struct {
 	AdoptedReads    int64  `json:"adopted_reads"`
 	AdoptedEdits    int64  `json:"adopted_edits"`
 	LastAdoptedAt   string `json:"last_adopted_at"`
+	DetailLoaded    bool   `json:"-"`
 }
 
 func (i Item) Key() string {

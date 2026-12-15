@@ -298,7 +298,8 @@ func (s *Server) knowledgeRecalls(w http.ResponseWriter, r *http.Request) {
 			coalesce(json_extract(payload_json,'$.auto_hits'),0),
 			coalesce(json_extract(payload_json,'$.explicit_hits'),0),
 			coalesce(json_extract(payload_json,'$.last_recalled_at'),'')
-			FROM ops_records WHERE kind='recall_count' AND scope_id=?1 AND subject_id=?2 AND ref_id='count'`, dataset, doc).Scan(
+			FROM ops_records WHERE kind='recall_count' AND scope_id=?1 AND subject_id=?2 AND ref_id='count'
+			AND NOT EXISTS(SELECT 1 FROM memories WHERE dataset_id=?1 AND id=?2)`, dataset, doc).Scan(
 			&result.DocumentID, &result.Count, &result.AutoCount, &result.ExplicitCount, &result.Last,
 		)
 		if errors.Is(err, sql.ErrNoRows) {

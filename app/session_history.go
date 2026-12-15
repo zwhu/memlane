@@ -315,7 +315,7 @@ func (a *App) readSessionBatch(s *pane, qa, trace int, appendRows bool) {
 				withdrawRawRecallSession(s)
 				return
 			}
-			page.QAs, page.Traces, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, 0, 0, false, false
+			page.QAs, page.Traces, page.SessionRecalls, page.QAOffset, page.TraceOffset, page.QAMore, page.TraceMore = nil, nil, nil, 0, 0, false, false
 			mergeSessionHistoryMeta(&item, page, qa == 0 && trace == 0)
 			item.Detail, item.Body, item.SessionSummary = &page.SessionDetail, "", sessionHistoryUnavailable(page.HistoryMissingReason)
 			s.SessionTools, s.Selected, s.SourcePage = false, &item, &page
@@ -573,10 +573,13 @@ func sessionRecallHitTitle(h api.SessionRecallHit) string {
 	if h.HitKind == "raw_qa" {
 		return "历史问答片段"
 	}
+	if h.LifecycleState == "deleted" {
+		return "已删除记忆"
+	}
 	if t := strings.TrimSpace(h.Title); t != "" {
 		return t
 	}
-	return h.DocumentID
+	return "未命名记忆"
 }
 
 func sessionRecallAdoptionLabel(status string) (string, ui.Color) {
@@ -590,13 +593,29 @@ func sessionRecallAdoptionLabel(status string) (string, ui.Color) {
 	}
 }
 
-func (a *App) openSessionRecallHit(hit api.SessionRecallHit) {
+func (a *App) openSessionRecallHit(s *pane, hit api.SessionRecallHit) {
 	if hit.LifecycleState == "deleted" || hit.DatasetID == "" || hit.DocumentID == "" {
 		return
 	}
-	origin := a.readingLocation()
+	if hit.HitKind == "raw_qa" && strings.TrimSpace(hit.SessionID) == "" {
+		return
+	}
+	origin := a.captureSessionRecallOrigin(s)
 	if hit.HitKind == "raw_qa" {
-		_ = a.openReadingResult(Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: KindRawQA}, origin)
+		a.openRecalledQA(RecallEvent{Hits: []api.ActivityRecallHit{{
+			Dataset:   hit.DatasetID,
+			Document:  hit.DocumentID,
+			Kind:      "qa",
+			SessionID: hit.SessionID,
+			EntryID:   hit.EntryID,
+			MessageID: hit.MessageID,
+			UserID:    hit.UserID,
+			AgentID:   hit.AgentID,
+			ArchiveID: hit.ArchiveID,
+		}}}, hit.DatasetID)
+		if target := a.state(); a.page == "知识" && a.kind == "原始记录" {
+			a.searchOrigin, a.searchPane, a.searchAnchor = origin, target, nil
+		}
 		return
 	}
 	title := sessionRecallHitTitle(hit)
@@ -606,6 +625,9 @@ func (a *App) openSessionRecallHit(hit api.SessionRecallHit) {
 				a.navigateKind("知识", idx, "遗忘盒子")
 				target := a.state()
 				it := Item{ID: hit.DocumentID, Dataset: hit.DatasetID, Kind: "遗忘盒子", Title: title}
+				if !containsReadingItem(target.Items, it.Key()) {
+					target.Items = append([]Item{it}, target.Items...)
+				}
 				a.searchOrigin, a.searchPane, a.searchAnchor = origin, target, &it
 				a.selectForgottenMemory(target, it)
 				return
@@ -655,7 +677,7 @@ func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, recal
 				title := sessionRecallHitTitle(h)
 				adoptLabel, adoptColor := sessionRecallAdoptionLabel(h.AdoptionStatus)
 				rowKey := "session-recall-row-" + item.Key() + "-" + h.DatasetID + "-" + h.DocumentID
-				disabled := h.LifecycleState == "deleted"
+				disabled := h.LifecycleState == "deleted" || (h.HitKind == "raw_qa" && strings.TrimSpace(h.SessionID) == "")
 				btn := ui.ButtonBase(c.Key(rowKey)).Role(ui.RoleButton).Label(title).
 					Cursor(ui.CursorPointer).FillWidth().Padding(sp1, sp2).Gap(sp2).Radius(radiusSmall).AlignItems(ui.Center).Justify(ui.Start).BorderWidth(0)
 				if disabled {
@@ -671,13 +693,13 @@ func (a *App) renderSessionRecallsStrip(c *ui.Context, s *pane, item Item, recal
 					ui.Text(c, title).Font(fontUI).FontSize(fsFootnote).FontWeight(400).TextColor(titleColor).SingleLine().Grow(1).MinWidth(0)
 					if h.LifecycleState == "superseded" {
 						ui.Text(c, "已入遗忘盒子").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
-					} else if h.LifecycleState == "deleted" {
+					} else if disabled {
 						ui.Text(c, "已删除").Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(tok.Text3).SingleLine().Shrink(0)
 					}
 					if adoptLabel != "" {
 						ui.Text(c, adoptLabel).Font(fontUI).FontSize(fsCaption).FontWeight(500).TextColor(adoptColor).SingleLine().Shrink(0)
 					}
-				}).OnClick(func() { a.openSessionRecallHit(h) })
+				}).OnClick(func() { a.openSessionRecallHit(s, h) })
 			}
 		})
 	})

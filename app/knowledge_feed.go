@@ -347,6 +347,7 @@ func (c ProjectControlClient) knowledgeRecall(ctx context.Context, i Item) (*Kno
 	if result.Count < 0 || (result.Count > 0 && result.StartedAt == "") {
 		return nil, fmt.Errorf("召回统计尚未确认")
 	}
+	result.DetailLoaded = true
 	return &result, nil
 }
 
@@ -376,17 +377,19 @@ func knowledgeCardRecall(i Item) (string, string) {
 	if st.AutoCount > 0 || st.ExplicitCount > 0 {
 		tip += fmt.Sprintf(" 自动 %d 次 / 主动 %d 次。", st.AutoCount, st.ExplicitCount)
 	}
-	if st.HasFileAnchors {
-		if st.AdoptedSessions > 0 {
-			tip += fmt.Sprintf(" 已在 %d 场自动召回会话中读取或修改关联文件（读 %d 场 / 改 %d 场）。", st.AdoptedSessions, st.AdoptedReads, st.AdoptedEdits)
-			if st.LastAdoptedAt != "" {
-				tip += " 最近采纳：" + displayDate(st.LastAdoptedAt) + "。"
+	if st.DetailLoaded || st.HasFileAnchors || st.AdoptedSessions > 0 {
+		if st.HasFileAnchors {
+			if st.AdoptedSessions > 0 {
+				tip += fmt.Sprintf(" 已在 %d 场自动召回会话中读取或修改关联文件（读 %d 场 / 改 %d 场）。", st.AdoptedSessions, st.AdoptedReads, st.AdoptedEdits)
+				if st.LastAdoptedAt != "" {
+					tip += " 最近采纳：" + displayDate(st.LastAdoptedAt) + "。"
+				}
+			} else {
+				tip += " 含仓库文件锚点，暂未观测到关联文件读写采纳。"
 			}
 		} else {
-			tip += " 含仓库文件锚点，暂未观测到关联文件读写采纳。"
+			tip += " 不含单仓文件路径锚点，不统计文件读写采纳。"
 		}
-	} else {
-		tip += " 不含单仓文件路径锚点，不统计文件读写采纳。"
 	}
 	if st.StartedAt != "" {
 		tip += " 自 " + displayDate(st.StartedAt) + " 起记录，旧历史不补算。"

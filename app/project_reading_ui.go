@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -25,10 +26,35 @@ type projectReadingState struct {
 type readingLocation struct {
 	Page, Kind, ProjectID, SettingsProject, SearchIdentity string
 	Index                                                  int
-	FromOverview, FeedDetail                               bool
+	FromOverview, FeedDetail, FromSessionRecall            bool
 	Floors                                                 map[*pane]int
 	SettingsParent, SearchOrigin                           *readingLocation
 	SearchAnchor                                           *Item
+	SessionItem                                            *Item
+	SessionHistory                                         []Item
+	SessionPage                                            *SessionHistoryPage
+	SessionReturn                                          *readingLocation
+}
+
+func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
+	loc := a.readingLocation()
+	loc.FromSessionRecall = true
+	if s != nil {
+		if s.Selected != nil {
+			itemCopy := *s.Selected
+			loc.SessionItem = &itemCopy
+		}
+		loc.SessionHistory = slices.Clone(s.History)
+		loc.SessionPage = s.SourcePage
+		loc.SessionReturn = s.SourceReturn
+	}
+	return loc
+}
+
+func (a *App) returnFromSessionRecall() {
+	origin := a.searchOrigin
+	a.searchOrigin, a.searchPane, a.searchAnchor = nil, nil, nil
+	a.restoreReadingLocation(origin)
 }
 
 func (a *App) readingLocation() *readingLocation {
@@ -70,6 +96,22 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 		a.settingsOrigin, a.access.OpenProject = v.SettingsParent, v.SettingsProject
 	}
 	a.fromOverview, a.overviewSourceFloor = v.FromOverview, v.Floors
+	if v.FromSessionRecall && v.SessionItem != nil {
+		s := a.state()
+		cancelPaneRead(s)
+		s.readRequest++
+		itemCopy := *v.SessionItem
+		s.Selected = &itemCopy
+		s.History = slices.Clone(v.SessionHistory)
+		s.SourcePage = v.SessionPage
+		s.SourceReturn = v.SessionReturn
+		s.RawRecall = nil
+		s.Reading, s.SessionTools, s.SessionSubagents, s.Error = false, false, false, ""
+		if !containsReadingItem(s.Items, itemCopy.Key()) {
+			s.Items = append([]Item{itemCopy}, s.Items...)
+		}
+		s.RevealItem = itemCopy.Key()
+	}
 	if p, ok := a.current(); ok && v.SearchOrigin != nil && v.SearchAnchor != nil && v.SearchIdentity == a.readingIdentity && v.SearchAnchor.Dataset == p.Dataset {
 		a.searchOrigin, a.searchPane, a.searchAnchor = v.SearchOrigin, a.state(), v.SearchAnchor
 	}
@@ -92,6 +134,10 @@ func (a *App) projectHeader(c *ui.Context) {
 		var back func()
 		label := "返回总览"
 		switch {
+		case a.hasSearchOriginFor(a.state()) && a.searchOrigin.FromSessionRecall && len(a.state().History) > 0:
+			back, label = func() { a.returnFromSource(a.state()) }, "返回记忆"
+		case a.hasSearchOriginFor(a.state()) && a.searchOrigin.FromSessionRecall:
+			back, label = a.returnFromSessionRecall, "返回会话"
 		case a.hasSearchOriginFor(a.state()) && len(a.state().History) > 0:
 			back, label = func() { a.returnFromSource(a.state()) }, "返回搜索结果"
 		case a.hasSearchOriginFor(a.state()):

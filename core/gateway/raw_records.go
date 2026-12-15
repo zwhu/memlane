@@ -396,7 +396,7 @@ func (s *Server) rawSessionHistory(w http.ResponseWriter, r *http.Request) {
 		"parent_label":      parentLabel,
 		"subagents":         subagents,
 	}
-	if len(history.SessionRecalls) > 0 {
+	if historyAvailable && len(history.SessionRecalls) > 0 {
 		resp["session_recalls"] = history.SessionRecalls
 	}
 	if !historyAvailable {

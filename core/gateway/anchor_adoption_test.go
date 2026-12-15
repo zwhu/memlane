@@ -407,3 +407,32 @@ func TestAnchorAdoptionFullContentRegistrationAndRecallsEndpoint(t *testing.T) {
 		t.Fatalf("m-common has_file_anchors = %v, want false", commonResp["has_file_anchors"])
 	}
 }
+
+func TestLoadSessionRecallsQueryPlanUsesIdentityIndex(t *testing.T) {
+	_, store, _ := testServer(t, nil)
+	rows, err := store.Reader().QueryContext(t.Context(), `EXPLAIN QUERY PLAN
+		SELECT id,payload_json,created_at FROM ops_records
+		WHERE kind='recall_event' AND scope_id=?1 AND subject_id=?2 AND ref_id<>''
+		AND json_extract(payload_json,'$.session_id')=?3
+		UNION ALL
+		SELECT id,payload_json,created_at FROM ops_records
+		WHERE kind='recall_event' AND scope_id='' AND subject_id=?2 AND ref_id<>''
+		AND json_extract(payload_json,'$.session_id')=?3`, "ds", "agent", "sess-1")
+	must(t, err)
+	defer rows.Close()
+	var details []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		must(t, rows.Scan(&id, &parent, &notused, &detail))
+		details = append(details, detail)
+	}
+	must(t, rows.Err())
+	joined := strings.Join(details, "\n")
+	if strings.Count(joined, "idx_ops_records_identity") < 2 {
+		t.Fatalf("expected both UNION ALL branches to use idx_ops_records_identity, got:\n%s", joined)
+	}
+	if strings.Contains(joined, "TEMP B-TREE") {
+		t.Fatalf("unexpected TEMP B-TREE in loadSessionRecalls plan:\n%s", joined)
+	}
+}

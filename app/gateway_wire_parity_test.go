@@ -5439,13 +5439,15 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	t.Cleanup(func() { check(store.Close()) })
 
 	const (
-		token     = "wire-parity-step1-recall-adoption-token"
-		projectID = "proj-step1"
-		datasetID = "proj-step1-ds"
-		commonDS  = "common-step1-ds"
-		agentID   = "codex-step1"
-		userID    = "owner-step1"
-		sessionID = "sess-step1-1"
+		token       = "wire-parity-step1-recall-adoption-token"
+		projectID   = "proj-step1"
+		datasetID   = "proj-step1-ds"
+		otherProjDS = "other-step1-ds"
+		commonDS    = "common-step1-ds"
+		agentID     = "codex-step1"
+		userID      = "owner-step1"
+		sessionID   = "sess-step1-1"
+		prevSessID  = "sess-step1-prev"
 	)
 	tokenFile := filepath.Join(dir, "management.token")
 	check(os.WriteFile(tokenFile, []byte(token), 0o600))
@@ -5454,6 +5456,10 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		ID: projectID, Name: "Step1Proj", DatasetID: datasetID, DatasetName: "step1",
 		Aliases: []string{filepath.Join(dir, "repo")}, Status: "verified", DesiredRevision: 1, AutoCapture: true,
 	}))
+	check(store.UpsertProject(ctx, domain.Project{
+		ID: "other-step1", Name: "OtherProj", DatasetID: otherProjDS, DatasetName: "other",
+		Aliases: []string{filepath.Join(dir, "other")}, Status: "verified", DesiredRevision: 1, AutoCapture: true,
+	}))
 	check(store.UpsertCommonConfig(ctx, domain.CommonConfig{
 		ID: "common", Name: "Common", DatasetID: commonDS, Status: "verified", DesiredRevision: 1,
 	}))
@@ -5461,17 +5467,46 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		ID: agentID, Kind: "codex", Name: "Codex", DefaultAccess: domain.AccessMaintain,
 	}))
 
-	// Seed memories: anchored project memory, pure conceptual project memory, superseded memory, and common memory.
-	_, err = store.Writer().ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,code_anchors_json,lifecycle_state,meta_json,created_at,updated_at,effective_date)
+	// Seed memories: anchored, conceptual, superseded (older than 35 newer forgotten items),
+	// soft-deleted, common, and unrelated other-project memory.
+	_, err = store.Writer().ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,code_anchors_json,lifecycle_state,meta_json,created_at,updated_at,effective_date,sort_ts_desc_key)
 		VALUES
-		('mem-anchored','proj-step1-ds','memory','锚点记忆标题','详细说明位于 core/gateway/hooks.go 尾部。','h1','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15'),
-		('mem-concept','proj-step1-ds','memory','纯概念约定','所有对外接口必须返回脱敏错误码。','h2','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15'),
-		('mem-old','proj-step1-ds','memory','已换版旧记忆','旧版流程说明','h3','[]','superseded','{}','2026-12-14T01:00:00Z','2026-12-14T01:00:00Z','2026-12-14'),
-		('mem-common','common-step1-ds','common','通用规范','通用记忆里提到 core/gateway/hooks.go 不统计单仓采纳。','h4','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15')`)
+		('mem-anchored','proj-step1-ds','memory','锚点记忆标题','详细说明位于 core/gateway/hooks.go 尾部。','h1','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15',1000),
+		('mem-concept','proj-step1-ds','memory','纯概念约定','所有对外接口必须返回脱敏错误码。','h2','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15',1001),
+		('mem-old','proj-step1-ds','memory','已换版旧记忆','旧版流程说明','h3','[]','superseded','{}','2026-12-10T01:00:00Z','2026-12-10T01:00:00Z','2026-12-10',9999),
+		('mem-deleted','proj-step1-ds','memory','机密已删除标题','不可泄露正文','h5','[]','deleted','{}','2026-12-14T01:00:00Z','2026-12-14T01:00:00Z','2026-12-14',1002),
+		('mem-common','common-step1-ds','common','通用规范','通用记忆里提到 core/gateway/hooks.go 不统计单仓采纳。','h4','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15',1003),
+		('mem-other','other-step1-ds','memory','他仓机密记忆','不应跨仓泄露','h6','[]','active','{}','2026-12-15T01:00:00Z','2026-12-15T01:00:00Z','2026-12-15',1004)`)
+	check(err)
+	// Seed 35 newer superseded memories so mem-old (sort_ts_desc_key=9999) falls off page 1 (limit 30).
+	for idx := range 35 {
+		_, err = store.Writer().ExecContext(ctx, `INSERT INTO memories(id,dataset_id,kind,title,content,content_hash,code_anchors_json,lifecycle_state,meta_json,created_at,updated_at,effective_date,sort_ts_desc_key)
+			VALUES(?,?,?,?,?,'hf','[]','superseded','{}','2026-12-14T01:00:00Z','2026-12-14T01:00:00Z','2026-12-14',?)`,
+			fmt.Sprintf("mem-newer-old-%02d", idx), datasetID, "memory", fmt.Sprintf("较新遗忘记忆 %02d", idx), "body", int64(100+idx))
+		check(err)
+	}
+
+	// Seed archived session QAs: current session + previous session referenced by rawqa hit.
+	now := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "qa-step1-prev", UserID: userID, DatasetID: datasetID, SessionID: prevSessID,
+			MessageID: "qa-step1-prev", PayloadSHA256: "qa-step1-prev", EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "qa-step1-prev", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+			SessionID: prevSessID, MessageID: "qa-step1-prev", CaptureKey: "qa-step1-prev", Kind: "capture_qa",
+			PayloadJSON: `{"question":"历史会话问题","answer":"历史会话回答"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{
+			EventAt: domain.FormatUTCNS(now.Add(-time.Hour)), Title: "历史会话问题", DeliveryPurpose: "qa",
+		},
+	})
+	check(err)
+	const prevEntryID = "prev-entry-1"
+	_, err = store.Writer().ExecContext(ctx, `UPDATE messages SET entry_id=? WHERE dataset_id=? AND session_id=? AND kind='capture_qa'`, prevEntryID, datasetID, prevSessID)
 	check(err)
 
-	// Seed archived session QA so /api/raw-records/session-history returns the session.
-	now := time.Date(2026, 12, 15, 2, 0, 0, 0, time.UTC)
 	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
 		Receipt: domain.CaptureReceipt{
 			CaptureKey: "qa-step1-1", UserID: userID, DatasetID: datasetID, SessionID: sessionID,
@@ -5489,11 +5524,13 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	check(err)
 	check(store.UpsertCatalogSyncState(ctx, domain.CatalogSyncState{DatasetID: datasetID, CatalogVersion: "step1-v1"}))
 
-	// Record 2 session-bound recall events (overlapping mem-anchored, plus mem-old & rawqa:entry-1)
-	// plus 1 explicit recall without session_id (must NOT leak into session_recalls).
+	// Record session-bound recall events:
+	// - ev-s1-1 with HistoryLocalUserID (verifies imported-session continuation compatibility)
+	// - ev-s1-2 with scope_id="" containing common + rawqa + deleted + cross-project mem-other (must filter mem-other!)
+	// - ev-legacy-no-session without session_id (must NOT leak into session_recalls)
 	_, err = store.RecordRecallQuery(ctx, domain.RecallEventInput{
 		AgentID: agentID, EventID: "ev-s1-1", Channel: "automatic",
-		ProjectDatasetID: datasetID, SessionID: sessionID, UserID: userID,
+		ProjectDatasetID: datasetID, SessionID: sessionID, UserID: domain.HistoryLocalUserID,
 		Hits: []domain.RecallHit{
 			{DatasetID: datasetID, DocumentID: "mem-anchored"},
 			{DatasetID: datasetID, DocumentID: "mem-old"},
@@ -5502,10 +5539,13 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	check(err)
 	_, err = store.RecordRecallQuery(ctx, domain.RecallEventInput{
 		AgentID: agentID, EventID: "ev-s1-2", Channel: "automatic",
-		ProjectDatasetID: datasetID, SessionID: sessionID, UserID: userID,
+		SessionID: sessionID, UserID: userID,
 		Hits: []domain.RecallHit{
 			{DatasetID: datasetID, DocumentID: "mem-anchored"},
-			{DatasetID: datasetID, DocumentID: "rawqa:entry-1"},
+			{DatasetID: datasetID, DocumentID: "mem-deleted"},
+			{DatasetID: commonDS, DocumentID: "mem-common"},
+			{DatasetID: otherProjDS, DocumentID: "mem-other"},
+			{DatasetID: datasetID, DocumentID: "rawqa:" + prevEntryID},
 		},
 	})
 	check(err)
@@ -5544,23 +5584,32 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		HTTP:   httpClient,
 	}
 
-	// 1. Wire parity: GET /api/knowledge/recalls decodes new fields accurately.
+	// 1. Wire parity: GET /api/knowledge/recalls decodes new fields and marks DetailLoaded.
 	anchoredStats, err := control.knowledgeRecall(ctx, Item{ID: "mem-anchored", Dataset: datasetID, Kind: "知识"})
 	check(err)
-	if anchoredStats.Count != 3 || anchoredStats.AutoCount != 2 || anchoredStats.ExplicitCount != 1 ||
+	if !anchoredStats.DetailLoaded || anchoredStats.Count != 3 || anchoredStats.AutoCount != 2 || anchoredStats.ExplicitCount != 1 ||
 		!anchoredStats.HasFileAnchors || anchoredStats.AdoptedSessions != 1 || anchoredStats.AdoptedReads != 1 ||
 		anchoredStats.AdoptedEdits != 1 || anchoredStats.LastAdoptedAt != "2026-12-15T02:02:00.000000Z" {
 		t.Fatalf("anchored knowledgeRecall parity mismatch: %+v", anchoredStats)
 	}
 	conceptStats, err := control.knowledgeRecall(ctx, Item{ID: "mem-concept", Dataset: datasetID, Kind: "知识"})
 	check(err)
-	if conceptStats.Count != 1 || conceptStats.HasFileAnchors || conceptStats.AdoptedSessions != 0 {
+	if !conceptStats.DetailLoaded || conceptStats.Count != 1 || conceptStats.HasFileAnchors || conceptStats.AdoptedSessions != 0 {
 		t.Fatalf("concept knowledgeRecall parity mismatch: %+v", conceptStats)
 	}
 	commonStats, err := control.knowledgeRecall(ctx, Item{ID: "mem-common", Dataset: commonDS, Kind: "知识"})
 	check(err)
-	if commonStats.Count != 1 || commonStats.HasFileAnchors || commonStats.AdoptedSessions != 0 {
+	if !commonStats.DetailLoaded || commonStats.Count != 2 || commonStats.HasFileAnchors || commonStats.AdoptedSessions != 0 {
 		t.Fatalf("common knowledgeRecall parity mismatch: %+v", commonStats)
+	}
+	// List-card stats without DetailLoaded must NOT emit false negative anchor message.
+	_, listTip := knowledgeCardRecall(Item{ID: "mem-anchored", Dataset: datasetID, Kind: "知识", RecallStats: &KnowledgeRecallStats{Count: 3}})
+	if strings.Contains(listTip, "不含单仓文件路径锚点") {
+		t.Fatalf("unloaded list-card tooltip falsely claimed no file anchors: %q", listTip)
+	}
+	_, loadedConceptTip := knowledgeCardRecall(Item{ID: "mem-concept", Dataset: datasetID, Kind: "知识", RecallStats: conceptStats})
+	if !strings.Contains(loadedConceptTip, "不含单仓文件路径锚点") {
+		t.Fatalf("loaded concept tooltip missing anchor note: %q", loadedConceptTip)
 	}
 
 	// 2. Wire parity: GET /api/raw-records/session-history decodes deduplicated session_recalls.
@@ -5570,8 +5619,8 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	}
 	histPage, err := control.rawSessionHistory(ctx, sessItem, 0, 0)
 	check(err)
-	if len(histPage.SessionRecalls) != 3 {
-		t.Fatalf("session_recalls len = %d, want 3 (deduped, excluding legacy no-session): %+v", len(histPage.SessionRecalls), histPage.SessionRecalls)
+	if len(histPage.SessionRecalls) != 5 {
+		t.Fatalf("session_recalls len = %d, want 5 (deduped, including common/deleted/rawqa, excluding other-proj & legacy): %+v", len(histPage.SessionRecalls), histPage.SessionRecalls)
 	}
 	byDoc := map[string]api.SessionRecallHit{}
 	for _, h := range histPage.SessionRecalls {
@@ -5583,14 +5632,23 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	if h := byDoc["mem-old"]; h.HitKind != "memory" || h.Title != "已换版旧记忆" || h.LifecycleState != "superseded" || h.AdoptionStatus != "none" {
 		t.Fatalf("mem-old session recall = %+v", h)
 	}
-	if h := byDoc["rawqa:entry-1"]; h.HitKind != "raw_qa" || h.AdoptionStatus != "none" {
-		t.Fatalf("rawqa session recall = %+v", h)
+	if h := byDoc["mem-deleted"]; h.HitKind != "memory" || h.Title != "" || h.LifecycleState != "deleted" {
+		t.Fatalf("mem-deleted must sanitize title and mark deleted: %+v", h)
+	}
+	if h := byDoc["mem-common"]; h.HitKind != "memory" || h.DatasetID != commonDS || h.Title != "通用规范" {
+		t.Fatalf("mem-common session recall = %+v", h)
+	}
+	if h := byDoc["rawqa:"+prevEntryID]; h.HitKind != "raw_qa" || h.SessionID != prevSessID || h.EntryID != prevEntryID || h.ArchiveID == "" {
+		t.Fatalf("rawqa session recall missing target session identity: %+v", h)
+	}
+	if _, leaked := byDoc["mem-other"]; leaked {
+		t.Fatalf("cross-project memory leaked into session_recalls: %+v", histPage.SessionRecalls)
 	}
 	if _, leaked := byDoc["mem-concept"]; leaked {
 		t.Fatalf("legacy recall without session_id leaked into session_recalls: %+v", histPage.SessionRecalls)
 	}
 
-	// 3. UI verification: memory detail recall chip + session detail collapsible recalls strip & navigation.
+	// 3. UI verification: memory detail recall chip + session detail recalls round-trips.
 	anchoredItem := Item{ID: "mem-anchored", Dataset: datasetID, Kind: "知识", RecallStats: anchoredStats}
 	ttChip := ui.NewTester(func(c *ui.Context) {
 		ui.Row(c).Gap(8).Children(func() { knowledgeRecallLabel(c, anchoredItem) })
@@ -5612,40 +5670,97 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		ServiceURL:     gatewayURL,
 		ProjectControl: &ProjectControlConfig{URL: gatewayURL, ManagementTokenFile: tokenFile},
 		Projects:       []Project{{ID: projectID, Name: "Step1Proj", Path: filepath.Join(dir, "repo"), Dataset: datasetID}},
+		Common:         []Project{{ID: "common", Name: "Common", Dataset: commonDS}},
 	}, nil)
 	a.Client.HTTP = httpClient
 	a.syncSettingsTransport()
 	a.access.Loaded = true
 	a.access.Next = time.Now().Add(time.Hour)
 	a.monitor.EngineStatus = "已连接"
-	updates := make(chan func(), 64)
+	updates := make(chan func(), 128)
 	a.Update = func(fn func()) { updates <- fn }
 	t.Cleanup(func() { a.cancelAndResetPanes() })
 
 	a.navigateKind("知识", 0, "原始记录")
 	s := a.state()
 	drainReading(t, updates, func() bool {
-		return s.Loaded && !s.Loading && !s.Reading && s.Selected != nil && s.SourcePage != nil
+		return s.Loaded && !s.Loading && !s.Reading && s.Selected != nil && s.Selected.ID == sessionID && s.SourcePage != nil
 	})
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	const wantSummary = "本次会话：召回 3 条记忆（1 条已采纳）"
+	const wantSummary = "本次会话：召回 5 条记忆（1 条已采纳）"
 	if !tt.HasText(wantSummary) {
 		t.Fatalf("session detail missing recall summary strip %q; texts=%v", wantSummary, tt.Texts())
 	}
 	clickProjectUI(t, tt, wantSummary)
-	for _, wantText := range []string{"锚点记忆标题", "本会话已改关联文件", "已换版旧记忆", "已入遗忘盒子", "历史问答片段"} {
+	for _, wantText := range []string{"锚点记忆标题", "本会话已改关联文件", "已换版旧记忆", "已入遗忘盒子", "已删除记忆", "通用规范", "历史问答片段"} {
 		if !tt.HasText(wantText) {
 			t.Fatalf("expanded session recalls missing %q; texts=%v", wantText, tt.Texts())
 		}
 	}
-	// Clicking an active memory jumps to 记忆 tab and supports returning back to 原始记录.
-	clickProjectUI(t, tt, "锚点记忆标题")
-	if a.page != "知识" || a.kind != "知识" || a.searchOrigin == nil || a.searchOrigin.Kind != "原始记录" {
-		t.Fatalf("clicking recalled memory did not navigate with return origin: page=%q kind=%q origin=%+v", a.page, a.kind, a.searchOrigin)
+	if tt.HasText("机密已删除标题") || tt.HasText("mem-deleted") {
+		t.Fatalf("deleted memory leaked title or raw UUID: %v", tt.Texts())
 	}
-	a.returnToSearch()
-	if a.page != "知识" || a.kind != "原始记录" {
-		t.Fatalf("returnToSearch did not restore 原始记录: page=%q kind=%q", a.page, a.kind)
+
+	// Round-trip 1: active project memory -> returnFromSessionRecall -> restores session & !searchUI.Open.
+	clickProjectUI(t, tt, "锚点记忆标题")
+	tt.Frame()
+	if a.page != "知识" || a.kind != "知识" || a.searchOrigin == nil || !a.searchOrigin.FromSessionRecall {
+		t.Fatalf("clicking active memory did not set session recall origin: page=%q kind=%q origin=%+v", a.page, a.kind, a.searchOrigin)
+	}
+	clickProjectUI(t, tt, "返回会话")
+	if a.page != "知识" || a.kind != "原始记录" || a.searchUI.Open || a.state().Selected == nil || a.state().Selected.ID != sessionID {
+		t.Fatalf("return from active memory failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
+	}
+
+	// Round-trip 2: off-page superseded memory -> 遗忘盒子 preserves pinned mem-old after async list load -> return cleanly.
+	tt.Frame()
+	clickProjectUI(t, tt, "已换版旧记忆")
+	forgottenPane := a.state()
+	drainReading(t, updates, func() bool {
+		return forgottenPane.Loaded && !forgottenPane.Loading && !forgottenPane.Reading && forgottenPane.Selected != nil
+	})
+	if a.page != "知识" || a.kind != "遗忘盒子" || forgottenPane.Selected == nil || forgottenPane.Selected.ID != "mem-old" {
+		t.Fatalf("off-page superseded memory was not preserved in 遗忘盒子: page=%q kind=%q sel=%+v", a.page, a.kind, forgottenPane.Selected)
+	}
+	tt.Frame()
+	clickProjectUI(t, tt, "返回会话")
+	if a.page != "知识" || a.kind != "原始记录" || a.searchUI.Open || a.state().Selected == nil || a.state().Selected.ID != sessionID {
+		t.Fatalf("return from forgotten memory failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
+	}
+
+	// Round-trip 3: common memory -> 通用知识 -> return cleanly.
+	tt.Frame()
+	clickProjectUI(t, tt, "通用规范")
+	if a.page != "通用知识" || a.searchOrigin == nil || !a.searchOrigin.FromSessionRecall {
+		t.Fatalf("clicking common memory did not open 通用知识: page=%q origin=%+v", a.page, a.searchOrigin)
+	}
+	tt.Frame()
+	clickProjectUI(t, tt, "返回会话")
+	if a.page != "知识" || a.kind != "原始记录" || a.searchUI.Open || a.state().Selected == nil || a.state().Selected.ID != sessionID {
+		t.Fatalf("return from common memory failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
+	}
+
+	// Round-trip 4: raw_qa hit -> opens previous session (not UnavailableOnly) -> return restores original session.
+	tt.Frame()
+	clickProjectUI(t, tt, "历史问答片段")
+	rawPane := a.state()
+	drainReading(t, updates, func() bool {
+		return !rawPane.Loading && !rawPane.Reading && rawPane.Selected != nil && rawPane.Selected.ID == prevSessID
+	})
+	if rawPane.RawRecall == nil || rawPane.RawRecall.UnavailableOnly || rawPane.Selected == nil || rawPane.Selected.ID != prevSessID {
+		t.Fatalf("clicking raw_qa hit failed to open target session %q: rawRecall=%+v sel=%+v", prevSessID, rawPane.RawRecall, rawPane.Selected)
+	}
+	tt.Frame()
+	clickProjectUI(t, tt, "返回会话")
+	if a.page != "知识" || a.kind != "原始记录" || a.searchUI.Open || a.state().Selected == nil || a.state().Selected.ID != sessionID {
+		t.Fatalf("return from raw_qa session failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
+	}
+
+	// Deleted hit is disabled and clicking it stays on the current session.
+	tt.Frame()
+	a.openSessionRecallHit(a.state(), byDoc["mem-deleted"])
+	if a.page != "知识" || a.kind != "原始记录" || a.state().Selected == nil || a.state().Selected.ID != sessionID {
+		t.Fatalf("clicking deleted recall hit should be a no-op: page=%q kind=%q sel=%+v", a.page, a.kind, a.state().Selected)
 	}
 }

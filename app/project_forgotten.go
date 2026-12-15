@@ -148,15 +148,16 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 			}
 			s.Loaded, s.ForgottenUnsupported, s.Error, s.ForgottenNextCursor, s.More = true, false, "", page.NextCursor, page.NextCursor != ""
 			bodies := make(map[string]Item)
+			pinnedSelected := s.Selected != nil && a.searchPane == s && a.searchAnchor != nil && a.searchAnchor.ID == s.Selected.ID
 			if silent {
 				for _, old := range s.Items {
 					if old.BodyLoaded && old.ReadingState == "ready" {
 						bodies[old.ID] = old
 					}
 				}
-				if s.Selected != nil && s.Selected.BodyLoaded && s.Selected.ReadingState == "ready" {
-					bodies[s.Selected.ID] = *s.Selected
-				}
+			}
+			if (silent || pinnedSelected) && s.Selected != nil && s.Selected.BodyLoaded && s.Selected.ReadingState == "ready" {
+				bodies[s.Selected.ID] = *s.Selected
 			}
 			rows, meta := make([]Item, 0, len(page.Items)), make(map[string]api.ForgottenMemory, len(page.Items))
 			for _, row := range page.Items {
@@ -194,6 +195,16 @@ func (a *App) fetchForgottenMemories(s *pane, cursor string, silent bool) {
 					}
 					return
 				}
+			}
+			if pinnedSelected {
+				pinned := *s.Selected
+				s.Items = append([]Item{pinned}, rows...)
+				if !pinned.BodyLoaded || pinned.ReadingState != "ready" {
+					a.selectForgottenMemory(s, pinned)
+				} else {
+					stopForgottenDetailRead(s)
+				}
+				return
 			}
 			a.selectForgottenMemory(s, rows[0])
 		})
