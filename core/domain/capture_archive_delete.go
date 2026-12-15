@@ -103,7 +103,7 @@ func (s *Store) EraseCaptureArchive(ctx context.Context, a CaptureArchiveScope) 
 			capture_phase=CASE WHEN capture_phase='saved' THEN capture_phase ELSE 'cancelled_project_removed' END,
 			extract_phase='cancelled_project_removed',session_end_phase=CASE WHEN session_end_phase='' THEN '' ELSE 'cancelled_project_removed' END,
 			meta_json=json_set(json_remove(meta_json,'$.archive_title','$.auxiliary_stop_hash','$.auxiliary_answer_hash',
-				'$.auxiliary_question_hash'),'$.archive_cleanup_state',?1)
+				'$.auxiliary_question_hash','$.read_paths','$.post_error_read_paths','$.subagent_read_paths','$.read_paths_truncated'),'$.archive_cleanup_state',?1)
 			WHERE memlane_catalog_identity(dataset_id)=?3 AND session_id=?4 AND agent_id=?5 AND user_id=?6
 			AND archive_state<>''`, args...); err != nil {
 			return err

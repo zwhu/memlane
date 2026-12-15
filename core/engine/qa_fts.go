@@ -377,3 +377,110 @@ func DeleteQASearchChunksTx(ctx context.Context, tx *sql.Tx, datasetID string, m
 	_, err = tx.ExecContext(ctx, `DELETE FROM search_chunks WHERE `+predicate, datasetID, string(encoded))
 	return err
 }
+
+// AppendQASearchPhrasesTx merges extraPhrases into the phrase_exact_tokens and
+// phrase_fts_tokens columns of existing search_chunks rows owned by
+// (datasetID, source_kind='qa', messageRowID) without disturbing title,
+// content, or previously indexed trace phrases, and keeps external-content
+// search_fts synchronized. If no QA chunks exist for messageRowID, it is a
+// no-op and returns nil.
+func AppendQASearchPhrasesTx(ctx context.Context, tx *sql.Tx, datasetID string, messageRowID int64, extraPhrases []string) error {
+	datasetID = strings.TrimSpace(datasetID)
+	if tx == nil || datasetID == "" || messageRowID <= 0 {
+		return ErrInvalidArgument
+	}
+	cleaned := make([]string, 0, len(extraPhrases))
+	for _, phrase := range extraPhrases {
+		if trimmed := strings.TrimSpace(phrase); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+	extraExact, extraWords := TokenizeLexical(strings.Join(cleaned, "\n"))
+	if len(extraExact) == 0 && len(extraWords) == 0 {
+		return nil
+	}
+
+	type existingChunk struct {
+		chunkRowID        int64
+		phraseExactTokens string
+		phraseFTSTokens   string
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT chunk_rowid,phrase_exact_tokens,phrase_fts_tokens
+		FROM search_chunks
+		WHERE dataset_id=? AND source_kind='qa' AND message_row_id=?
+		ORDER BY ordinal,chunk_rowid`, datasetID, messageRowID)
+	if err != nil {
+		return err
+	}
+	var chunks []existingChunk
+	for rows.Next() {
+		var c existingChunk
+		if err := rows.Scan(&c.chunkRowID, &c.phraseExactTokens, &c.phraseFTSTokens); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		chunks = append(chunks, c)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if len(chunks) == 0 {
+		return nil
+	}
+
+	for _, c := range chunks {
+		mergedExact, exactChanged := mergeSearchTokenSet(c.phraseExactTokens, extraExact)
+		mergedFTS, ftsChanged := mergeSearchTokenSet(c.phraseFTSTokens, extraWords)
+		if !exactChanged && !ftsChanged {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(search_fts,rowid,`+qaSearchIndexColumns+`)
+			SELECT 'delete',chunk_rowid,`+qaSearchIndexColumns+` FROM search_chunks WHERE chunk_rowid=?`, c.chunkRowID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE search_chunks SET phrase_exact_tokens=?,phrase_fts_tokens=? WHERE chunk_rowid=?`,
+			mergedExact, mergedFTS, c.chunkRowID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO search_fts(rowid,`+qaSearchIndexColumns+`)
+			SELECT chunk_rowid,`+qaSearchIndexColumns+` FROM search_chunks WHERE chunk_rowid=?`, c.chunkRowID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func mergeSearchTokenSet(existing string, extra []string) (string, bool) {
+	if len(extra) == 0 {
+		return existing, false
+	}
+	tokens := strings.Fields(existing)
+	seen := make(map[string]struct{}, len(tokens)+len(extra))
+	for _, tok := range tokens {
+		seen[tok] = struct{}{}
+	}
+	added := false
+	for _, tok := range extra {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		if _, dup := seen[tok]; dup {
+			continue
+		}
+		seen[tok] = struct{}{}
+		tokens = append(tokens, tok)
+		added = true
+	}
+	if !added {
+		return existing, false
+	}
+	return strings.Join(tokens, " "), true
+}

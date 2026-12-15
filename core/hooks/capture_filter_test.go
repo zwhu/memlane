@@ -68,3 +68,47 @@ func TestCaptureFilterChecksShellCommandsAroundBenignPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestIsSensitiveCapturePath(t *testing.T) {
+	blocked := []string{
+		".env",
+		"config/.env.production",
+		"~/.aws/credentials",
+		"/Users/alice/.aws/config",
+		"sub/credentials",
+		"credentials.json",
+		".ssh/config",
+		"~/.ssh/id_rsa",
+		"/home/dev/.kube/config",
+		".gnupg/secring.gpg",
+		".npmrc",
+		".pypirc",
+		".netrc",
+		"certs/server.pem",
+		"certs/private.key",
+		"config/client_secret.json",
+		"deploy/secrets.yaml",
+		".secrets",
+		"secret",
+	}
+	for _, p := range blocked {
+		if !IsSensitiveCapturePath(p) {
+			t.Errorf("IsSensitiveCapturePath(%q) = false, want true", p)
+		}
+	}
+	allowed := []string{
+		"",
+		"AGENTS.md",
+		"docs/architecture/boundaries.md",
+		"core/hooks/secret_scanner_test.go",
+		"core/hooks/capture_filter.go",
+		"docs/secrets.md",
+		"pkg/auth/credentials_loader.go",
+		"scripts/devtool.sh",
+	}
+	for _, p := range allowed {
+		if IsSensitiveCapturePath(p) {
+			t.Errorf("IsSensitiveCapturePath(%q) = true, want false", p)
+		}
+	}
+}
