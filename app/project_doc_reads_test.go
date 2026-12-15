@@ -3,8 +3,13 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +26,8 @@ func TestDocIdentityNameAndDir(t *testing.T) {
 		wantDir  string
 	}{
 		{"AGENTS.md", "AGENTS.md", "项目根目录"},
-		{"core/AGENTS.md", "core/AGENTS.md", "core/"},
+		{"core/AGENTS.md", "core/AGENTS.md", ""},
+		{"docs/README.md", "docs/README.md", ""},
 		{".agent/skills/dual-code-review/SKILL.md", "dual-code-review/SKILL.md", ".agent/skills/"},
 		{"docs/architecture/boundaries.md", "boundaries.md", "docs/architecture/"},
 		{"README.md", "README.md", "项目根目录"},
@@ -32,6 +38,21 @@ func TestDocIdentityNameAndDir(t *testing.T) {
 		if gotName != tc.wantName || gotDir != tc.wantDir {
 			t.Errorf("docIdentityNameAndDir(%q) = (%q, %q), want (%q, %q)", tc.path, gotName, gotDir, tc.wantName, tc.wantDir)
 		}
+	}
+	// File row rendering for 1-level identity docs ("docs/README.md", "core/AGENTS.md") must NOT repeat "docs/" or "core/".
+	a := projectUIFixture()
+	ttRow := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).FillWidth().Children(func() {
+			a.renderSessionFileRow(c, "row-docs-readme", "ds", "docs/README.md", "")
+			a.renderSessionFileRow(c, "row-core-agents", "ds", "core/AGENTS.md", "core/AGENTS.md")
+		})
+	}, 680, 120)
+	ttRow.Frame()
+	if !slices.Contains(ttRow.Texts(), "docs/README.md") || slices.Contains(ttRow.Texts(), "docs/") {
+		t.Fatalf("renderSessionFileRow duplicated docs/ suffix for docs/README.md: %v", ttRow.Texts())
+	}
+	if !slices.Contains(ttRow.Texts(), "core/AGENTS.md") || slices.Contains(ttRow.Texts(), "core/") {
+		t.Fatalf("renderSessionFileRow duplicated core/ suffix for core/AGENTS.md: %v", ttRow.Texts())
 	}
 	if got := middleEllipsisPath("a/b/c/d/e/f/g/h/very-long-directory-segment", 24); !strings.Contains(got, "…") || len([]rune(got)) > 24 {
 		t.Fatalf("middleEllipsisPath did not elide middle cleanly: %q", got)
@@ -242,9 +263,24 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 	if st.Level != 3 || st.L3Pane.HighlightReadPath != "core/AGENTS.md" {
 		t.Fatalf("expected L3 with HighlightReadPath=core/AGENTS.md, got level=%d hl=%q", st.Level, st.L3Pane.HighlightReadPath)
 	}
-	for _, want := range []string{"在原始记录中打开 ›", "本场没有召回记忆", "读取 2 个文件 · 含子会话 1 个"} {
+	if tt.HasText("在原始记录中打开 ›") || tt.HasText("在原始记录中打开") {
+		t.Fatalf("L3 must not render removed '在原始记录中打开 ›' button; texts=%v", tt.Texts())
+	}
+	for _, want := range []string{docReadPromptButtonLabel, "召回记忆", "读取 2 个文件"} {
 		if !tt.HasText(want) {
 			t.Fatalf("L3 session reading missing %q; texts=%v", want, tt.Texts())
+		}
+	}
+	clickProjectUI(t, tt, "召回记忆")
+	tt.Frame()
+	if !tt.HasText("本场没有召回记忆") {
+		t.Fatalf("L3 Recall tab missing '本场没有召回记忆'; texts=%v", tt.Texts())
+	}
+	clickProjectUI(t, tt, "读取 2 个文件")
+	tt.Frame()
+	for _, want := range []string{"共 2 个项目文档 · 含子会话 1 个", "core/AGENTS.md", "子会话读取", "boundaries.md"} {
+		if !tt.HasText(want) {
+			t.Fatalf("L3 Doc Reads tab missing %q; texts=%v", want, tt.Texts())
 		}
 	}
 
@@ -260,26 +296,6 @@ func TestProjectDocReads3LevelDrillDownSortToggleAndEsc(t *testing.T) {
 	if st.Level != 1 {
 		t.Fatalf("re-clicking active 文档读取 tab from L2 did not return to L1: level=%d", st.Level)
 	}
-
-	// Re-enter L2 -> L3 -> click「在原始记录中打开 ›」-> verify async load preserves Selected & HighlightReadPath.
-	clickProjectUI(t, tt, "AGENTS.md")
-	drainReading(t, updates, func() bool { return st.SessionsLoaded && !st.SessionsLoading })
-	tt.Frame()
-	clickProjectUI(t, tt, "核对模块边界约束")
-	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3Pane.SourcePage != nil })
-	tt.Frame()
-	clickProjectUI(t, tt, "在原始记录中打开 ›")
-	rawPane := a.state()
-	drainReading(t, updates, func() bool { return rawPane.Loaded && !rawPane.Loading && !rawPane.Reading })
-	if a.kind != "原始记录" || rawPane.Selected == nil || rawPane.Selected.ID != sessionID || rawPane.SourcePage == nil || rawPane.HighlightReadPath != "core/AGENTS.md" || rawPane.Error != "" {
-		t.Fatalf("在原始记录中打开 › did not survive async load: kind=%q sel=%+v page=%v hl=%q err=%q",
-			a.kind, rawPane.Selected, rawPane.SourcePage != nil, rawPane.HighlightReadPath, rawPane.Error)
-	}
-	// Selecting another session clears HighlightReadPath.
-	a.selectReadingItem(rawPane, Item{ID: "sess-other", Dataset: datasetID, Kind: "会话", Session: &Session{ID: "sess-other", Dataset: datasetID}}, true)
-	if rawPane.HighlightReadPath != "" {
-		t.Fatalf("selecting another session did not clear HighlightReadPath: %q", rawPane.HighlightReadPath)
-	}
 }
 
 func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
@@ -293,16 +309,16 @@ func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
 			t.Errorf("isProjectDocReadPath(%q) = true, want false", badPath)
 		}
 	}
-	// Session with only .go and .git/* reads shows "没有读取项目文档" in top summary row.
+	// Session with only .go and .git/* reads shows "读取文档" tab and "没有读取项目文档" empty state.
 	a := projectUIFixture()
-	sessItem := Item{
+	rawSess := Item{
 		ID: "sess-go-only", Dataset: "ds", Kind: "会话", Title: "纯代码阅读",
 		Session: &Session{ID: "sess-go-only", Dataset: "ds", ArchiveBacked: true},
 	}
-	page := &SessionHistoryPage{
+	sessItem, page := sessionItemFromHistoryPage(rawSess, SessionHistoryPage{
 		Paging: true,
 		SessionDetail: SessionDetail{
-			Session:                *sessItem.Session,
+			Session:                *rawSess.Session,
 			Label:                  "纯代码阅读",
 			Count:                  1,
 			SessionRecallsRecorded: true,
@@ -313,63 +329,67 @@ func TestIsProjectDocReadPathAndNonDocReadPathsStayCopyOnly(t *testing.T) {
 				ReadPaths: []string{"cmd/memlane/main.go", ".git/HEAD"},
 			}},
 		},
-	}
+	})
 	p := &pane{Selected: &sessItem, SourcePage: page}
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).FillWidth().Children(func() {
-			a.renderSessionRecallsStrip(c, p, sessItem, page)
+		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+			a.renderGlobalSessionDetail(c, p, "Demo", sessItem, nil)
 		})
-	}, 720, 200)
+	}, 900, 480)
+	tt.Frame()
+	clickProjectUI(t, tt, "读取文档")
 	tt.Frame()
 	if !tt.HasText("没有读取项目文档") {
-		t.Fatalf("session reading only .go and docs/process/* should show 没有读取项目文档: %v", tt.Texts())
+		t.Fatalf("session reading only .go and .git/* should show 没有读取项目文档: %v", tt.Texts())
 	}
 }
 
 func TestSessionSummaryPreFeatureNotRecordedAndKnowledgeRecallUsage4States(t *testing.T) {
-	// 1. Pre-feature session (SessionRecallsRecorded=false, 0 recalls) shows muted non-expandable row.
+	// 1. Pre-feature session (SessionRecallsRecorded=false, 0 recalls) shows unrecorded notice in Recall tab and subagent reads in Doc Reads tab.
 	a := projectUIFixture()
-	sessItem := Item{
+	rawSess := Item{
 		ID: "sess-old", Dataset: "ds", Kind: "会话", Title: "旧会话",
 		Session: &Session{ID: "sess-old", Dataset: "ds", ArchiveBacked: true},
 	}
-	page := &SessionHistoryPage{
+	sessItem, page := sessionItemFromHistoryPage(rawSess, SessionHistoryPage{
 		Paging: true,
 		SessionDetail: SessionDetail{
-			Session:                *sessItem.Session,
+			Session:                *rawSess.Session,
 			Label:                  "旧会话",
 			Count:                  1,
 			SessionRecallsRecorded: false,
 			QAs: []QA{{
-				ID:                "q1",
-				Question:          "读一下",
-				Answer:            "好的",
-				ReadPaths:         []string{"AGENTS.md"},
+				ID:                 "q1",
+				Question:           "读一下",
+				Answer:             "好的",
+				ReadPaths:          []string{"AGENTS.md"},
 				PostErrorReadPaths: []string{"AGENTS.md"},
-				SubagentReadPaths: []string{"docs/sub.md"},
+				SubagentReadPaths:  []string{"docs/sub.md"},
 			}},
 		},
-	}
+	})
 	p := &pane{Selected: &sessItem, SourcePage: page}
 	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).FillWidth().Children(func() {
-			a.renderSessionRecallsStrip(c, p, sessItem, page)
+		ui.Column(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+			a.renderGlobalSessionDetail(c, p, "Demo", sessItem, nil)
 		})
-	}, 720, 320)
+	}, 900, 520)
 	tt.Frame()
-	if !tt.HasText("召回记忆") || !tt.HasText("该会话早于召回记录功能，未记录") {
-		t.Fatalf("pre-feature session missing unrecorded recall notice: %v", tt.Texts())
+	if !tt.HasText("召回记忆") || !tt.HasText("读取 2 个文件") {
+		t.Fatalf("session tabs missing 召回记忆 or 读取 2 个文件: %v", tt.Texts())
 	}
-	if !tt.HasText("读取 2 个文件 · 含子会话 1 个") {
-		t.Fatalf("session summary missing reads row with subagent count: %v", tt.Texts())
+	clickProjectUI(t, tt, "召回记忆")
+	tt.Frame()
+	if !tt.HasText("该会话早于召回记录功能，未记录") {
+		t.Fatalf("pre-feature session Recall tab missing unrecorded recall notice: %v", tt.Texts())
 	}
-	// Expand reads row and verify subagent heading & zero Step 3 tags.
-	clickProjectUI(t, tt, "读取 2 个文件 · 含子会话 1 个")
-	if !tt.HasText("AGENTS.md") || !tt.HasText("子会话读取") || !tt.HasText("sub.md") {
-		t.Fatalf("expanded reads row missing files or subagent heading: %v", tt.Texts())
+	clickProjectUI(t, tt, "读取 2 个文件")
+	tt.Frame()
+	if !tt.HasText("共 2 个项目文档 · 含子会话 1 个") || !tt.HasText("AGENTS.md") || !tt.HasText("子会话读取") || !tt.HasText("sub.md") {
+		t.Fatalf("Doc Reads tab missing files or subagent heading: %v", tt.Texts())
 	}
 	if tt.HasText("报错后补读") {
-		t.Fatalf("session reads row must not show Step 3 报错后补读 tag: %v", tt.Texts())
+		t.Fatalf("Doc Reads tab must not show Step 3 报错后补读 tag: %v", tt.Texts())
 	}
 
 	// 2. Knowledge detail 4-state「召回与使用」copy.
@@ -855,5 +875,512 @@ func TestProjectFiveTabsUnifiedTransitionMotionAndIdleZeroCPU(t *testing.T) {
 	tt.Frame()
 	if stDoc.Level != 1 {
 		t.Fatalf("re-clicking active 文档读取 tab from L2 did not return to L1: level=%d", stDoc.Level)
+	}
+}
+
+func TestDocReadsAnalysisPromptCopyL2AndL3(t *testing.T) {
+	const (
+		projectID = "proj-prompt"
+		datasetID = "proj-prompt-ds"
+		sessionID = "sess-prompt-1"
+	)
+	daily12 := make([]int, 91)
+	daily12[90] = 6
+	daily12[88] = 6
+
+	a := New(Config{
+		Projects: []Project{{ID: projectID, Name: "Memlane", Path: "/tmp/memlane", Dataset: datasetID}},
+	}, nil)
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+	a.navigateKind("知识", 0, "文档读取")
+	p := a.Config.Projects[0]
+	st := a.docReadsStateFor(p)
+	st.Loaded = true
+	st.Loading = false
+	st.Resp = api.ProjectDocReadsResponse{
+		ProjectID:         projectID,
+		DatasetID:         datasetID,
+		TodayDate:         "2026-12-15",
+		ActiveSessions30d: 15,
+		ActiveSessions90d: 25,
+		Items: []api.ProjectDocReadItem{
+			{Path: "core/AGENTS.md", ExistsOnDisk: true, RootSessionCount: 16, DailySessions: daily12, Sessions30d: 12, Sessions90d: 16, LastReadAt30d: "2026-12-15T09:00:00Z", LastReadAt90d: "2026-12-15T09:00:00Z"},
+			{Path: ".trae/skills/handoff/SKILL.md", ExistsOnDisk: true, RootSessionCount: 0, Sessions30d: 0, Sessions90d: 0},
+			{Path: "docs/removed.md", ExistsOnDisk: false, GitIgnored: true, RootSessionCount: 2, Sessions30d: 2, Sessions90d: 2, LastReadAt30d: "2026-12-10T09:00:00Z"},
+		},
+	}
+
+	// 1. L2 0-hit Skill document: EmptyState hint + tooltip + copied feedback + adaptive zero-hit & Skill checks.
+	st.Level = 2
+	st.SelectedPath = ".trae/skills/handoff/SKILL.md"
+	st.SessionsLoaded = true
+	st.SessionsLoading = false
+	st.Sessions = nil
+	st.SessionsTotal = 0
+
+	tt := ui.NewTester(a.View, 1200, 820)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+
+	if !tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("L2 0-hit view missing %q button; texts=%v", docReadPromptButtonLabel, tt.Texts())
+	}
+	if !tt.HasText("切换到 90 天可查看更早的记录。也可点击右上角「复制分析 Prompt」，粘贴到编码 Agent 排查未命中原因。") {
+		t.Fatalf("L2 0-hit EmptyState missing diagnostic prompt guidance; texts=%v", tt.Texts())
+	}
+	btnRect, ok := tt.Find(docReadPromptButtonLabel)
+	if !ok {
+		t.Fatalf("could not locate L2 %q button", docReadPromptButtonLabel)
+	}
+	tt.Move(btnRect.X+btnRect.W/2, btnRect.Y+btnRect.H/2)
+	tt.Advance(800 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText(docReadPromptL2Tooltip) {
+		t.Fatalf("hovering L2 prompt button did not display L2 tooltip; texts=%v", tt.Texts())
+	}
+
+	clickProjectUI(t, tt, docReadPromptButtonLabel)
+	tt.Frame()
+	l2ZeroClip := tt.Clipboard()
+	for _, want := range []string{
+		"`.trae/skills/handoff/SKILL.md`",
+		"Memlane（近 30 天共 3 篇项目文档/Skill，其中 2 篇被读取）",
+		"0 / 15 场读文档会话（0.0%）",
+		"统计口径：Memlane 仅统计 Agent 的**显式读文件工具调用**",
+		"新建/改名核查",
+		"Skill 触发核查",
+		"disable-model-invocation: true",
+		"零命中原因排查",
+		"保持现状，无需修改",
+	} {
+		if !strings.Contains(l2ZeroClip, want) {
+			t.Fatalf("L2 0-hit Skill prompt missing %q:\n%s", want, l2ZeroClip)
+		}
+	}
+	if !tt.HasText("已复制") || !tt.HasText(docReadPromptCopiedHint) {
+		t.Fatalf("L2 copied state or inline hint missing after clicking prompt button; texts=%v", tt.Texts())
+	}
+	// Move pointer off button so tooltip closes, advance past 3.5s, and verify idle settle (0% CPU).
+	tt.Move(10, 10)
+	tt.Advance(4 * time.Second)
+	tt.Frame()
+	if tt.HasText("已复制") || tt.HasText(docReadPromptCopiedHint) || !tt.HasText(docReadPromptButtonLabel) {
+		t.Fatalf("L2 copied feedback did not expire cleanly after 3.5s; texts=%v", tt.Texts())
+	}
+	if tt.FramePending() {
+		t.Fatalf("L2 prompt button left pending animation/timer frame after expiry")
+	}
+
+	// 2. L2 populated rule document (core/AGENTS.md): 90d comparison + recent session sample + rule-hierarchy hint.
+	st.SelectedPath = "core/AGENTS.md"
+	st.SessionsTotal = 1
+	st.Sessions = []api.ProjectDocReadSessionItem{{
+		ID: sessionID, DatasetID: datasetID, SessionID: sessionID,
+		UserID: "codex-1", AgentID: "codex-1", Agent: "codex",
+		Title: "核对模块边界约束", ReadTurns: []int{1}, LastReadAt: "2026-12-15T09:00:00Z",
+	}}
+	tt.Frame()
+	clickProjectUI(t, tt, docReadPromptButtonLabel)
+	tt.Frame()
+	l2RuleClip := tt.Clipboard()
+	for _, want := range []string{
+		"`core/AGENTS.md`",
+		"12 / 15 场读文档会话（80.0%）",
+		"近 90 天对照：16 / 25 场（64.0%）",
+		"Codex · 第 1 轮读取：《核对模块边界约束》",
+		"规则层级核查",
+		"会话意图对照",
+	} {
+		if !strings.Contains(l2RuleClip, want) {
+			t.Fatalf("L2 rule prompt missing %q:\n%s", want, l2RuleClip)
+		}
+	}
+
+	// 3. L3 session view: breadcrumb button + tooltip + turn/co-read/post-error/recall context + revocation guard.
+	avail := true
+	sessItem := Item{
+		ID: sessionID, Dataset: datasetID, Kind: "会话", Title: "核对模块边界约束",
+		Date: "2026-12-15T09:00:00Z",
+		Session: &Session{
+			ID: sessionID, Dataset: datasetID, User: "codex-1", Agent: "codex-1", AgentKind: "codex",
+			ArchiveBacked: true,
+		},
+	}
+	page := SessionHistoryPage{
+		Paging: true,
+		Limit:  20,
+		SessionDetail: SessionDetail{
+			Session:                *sessItem.Session,
+			Label:                  "核对模块边界约束",
+			Count:                  1,
+			HistoryAvailable:       &avail,
+			SessionRecallsRecorded: true,
+			SessionRecalls: []api.SessionRecallHit{{
+				DatasetID: datasetID, DocumentID: "mem-1", Title: "core 与 kit 单向分层边界",
+			}},
+			QAs: []QA{{
+				ID:                 "qa-1",
+				ArchiveID:          "arch-1",
+				Question:           "修改 core/engine 前先检查分层红线并修复编译报错",
+				Answer:             "已阅读 core/AGENTS.md 与 boundaries.md。",
+				ReadPaths:          []string{"core/AGENTS.md"},
+				PostErrorReadPaths: []string{"core/AGENTS.md"},
+				SubagentReadPaths:  []string{"docs/architecture/boundaries.md"},
+			}},
+		},
+	}
+	loadedItem, loadedPage := sessionItemFromHistoryPage(sessItem, page)
+	st.Level = 3
+	st.L3Loading = false
+	st.L3Error = ""
+	st.SelectedSession = &st.Sessions[0]
+	st.L3Pane = pane{
+		Selected:          &loadedItem,
+		SourcePage:        loadedPage,
+		HighlightReadPath: "core/AGENTS.md",
+		Tools:             map[string]bool{},
+	}
+	tt.Move(10, 10)
+	tt.Advance(4 * time.Second)
+	tt.Frame()
+
+	if tt.HasText("在原始记录中打开 ›") || tt.HasText("在原始记录中打开") {
+		t.Fatalf("L3 must not render '在原始记录中打开 ›'; texts=%v", tt.Texts())
+	}
+	l3BtnRect, ok := tt.Find(docReadPromptButtonLabel)
+	if !ok {
+		t.Fatalf("L3 breadcrumb missing %q button; texts=%v", docReadPromptButtonLabel, tt.Texts())
+	}
+	// Verify button sits inside the 36px breadcrumb bar on the right side.
+	crumbBack, ok := tt.Find("‹ 文档读取")
+	if !ok || l3BtnRect.X <= crumbBack.X+200 || math.Abs(float64((l3BtnRect.Y+l3BtnRect.H/2)-(crumbBack.Y+crumbBack.H/2))) > 4 {
+		t.Fatalf("L3 prompt button (%+v) not aligned on right side of 36px breadcrumb (%+v)", l3BtnRect, crumbBack)
+	}
+	tt.Move(l3BtnRect.X+l3BtnRect.W/2, l3BtnRect.Y+l3BtnRect.H/2)
+	tt.Advance(800 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText(docReadPromptL3Tooltip) {
+		t.Fatalf("hovering L3 prompt button did not display L3 tooltip; texts=%v", tt.Texts())
+	}
+
+	clickProjectUI(t, tt, docReadPromptButtonLabel)
+	tt.Frame()
+	l3Clip := tt.Clipboard()
+	for _, want := range []string{
+		"`core/AGENTS.md` **为什么在这场会话中被命中**",
+		"会话：《核对模块边界约束》（Agent：Codex）",
+		"首轮提问：「修改 core/engine 前先检查分层红线并修复编译报错」",
+		"同场文档广度：本场会话共读取 2 篇项目文档",
+		"第 1 轮（直接读取/报错后补读）：同轮还读取 `docs/architecture/boundaries.md` 共 1 篇",
+		"本场召回记忆（可能包含路径线索）：core 与 kit 单向分层边界",
+		"12 / 15 场读文档会话（80.0%）",
+		"评估 `80.0%` 的命中率是否符合该文档定位",
+	} {
+		if !strings.Contains(l3Clip, want) {
+			t.Fatalf("L3 diagnostic prompt missing %q:\n%s", want, l3Clip)
+		}
+	}
+	if !tt.HasText("已复制") || !tt.HasText(docReadPromptCopiedHint) {
+		t.Fatalf("L3 copied feedback or inline hint missing; texts=%v", tt.Texts())
+	}
+
+	// Revocation / unavailable history guard: button must immediately disappear.
+	unavail := false
+	loadedItem.Detail.HistoryAvailable = &unavail
+	tt.Frame()
+	if tt.HasText(docReadPromptButtonLabel) || tt.HasText("已复制") {
+		t.Fatalf("L3 prompt button must be withdrawn when session history is unavailable; texts=%v", tt.Texts())
+	}
+}
+
+func TestDocReadsL3GlobalScrollAlignmentAndSubagentMargins(t *testing.T) {
+	const (
+		projectID = "proj-l3-geom"
+		datasetID = "proj-l3-geom-ds"
+		sessionID = "sess-sub-1"
+		winW      = 1200
+		winH      = 820
+	)
+	avail := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/capabilities":
+			writeJSON(w, ControlCapabilities{ReadingContract: readingContract})
+		case "/api/raw-records/session-history":
+			qas := make([]QA, 0, 8)
+			for i := range 8 {
+				rp := []string(nil)
+				subRP := []string(nil)
+				if i == 0 {
+					// Subagent-only read so openDocReadLevel3 exercises !directMatched -> sessionTabDocReads!
+					subRP = []string{"docs/README.md"}
+				}
+				qas = append(qas, QA{
+					ID:                fmt.Sprintf("qa-%d", i+1),
+					ArchiveID:         fmt.Sprintf("arch-%d", i+1),
+					Question:          fmt.Sprintf("第 %d 轮：请核对 docs/README.md 索引与模块架构说明", i+1),
+					Answer:            "已完成文档核对并保持单向分层边界与 680px 阅读列几何严格一致。",
+					ReadPaths:         rp,
+					SubagentReadPaths: subRP,
+				})
+			}
+			writeJSON(w, SessionHistoryPage{
+				Paging:      true,
+				Limit:       20,
+				ParentLabel: "主控会话：全局视觉与对齐收口",
+				SessionDetail: SessionDetail{
+					Session: Session{
+						ID: sessionID, Dataset: datasetID, User: "agy-1", Agent: "agy-1", AgentKind: "antigravity",
+						ArchiveBacked: true, IsSubagent: true, ParentSessionID: "sess-parent-1", Updated: "2026-12-15T10:00:00Z",
+					},
+					Label:                  "子会话：审查 docs/README.md 路由",
+					Count:                  len(qas),
+					HistoryAvailable:       &avail,
+					SessionRecallsRecorded: true,
+					QAs:                    qas,
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := New(Config{
+		ServiceURL:     srv.URL,
+		ProjectControl: readingControlConfig(t, srv.URL),
+		Projects:       []Project{{ID: projectID, Name: "Memlane", Path: "/tmp/geom", Dataset: datasetID}},
+	}, nil)
+	a.access.Loaded = true
+	a.access.Next = time.Now().Add(time.Hour)
+	a.monitor.EngineStatus = "已连接"
+	updates := make(chan func(), 64)
+	a.Update = func(fn func()) { updates <- fn }
+	t.Cleanup(func() { a.cancelAndResetPanes() })
+
+	a.navigateKind("知识", 0, "文档读取")
+	p := a.Config.Projects[0]
+	st := a.docReadsStateFor(p)
+	st.Loaded = true
+	st.SelectedPath = "docs/README.md"
+	a.openDocReadLevel3(st, p, api.ProjectDocReadSessionItem{
+		ID: sessionID, DatasetID: datasetID, SessionID: sessionID,
+		UserID: "agy-1", AgentID: "agy-1", Agent: "antigravity",
+		Title: "子会话：审查 docs/README.md 路由", ViaSubagent: true, IsSubagent: true, ParentSessionID: "sess-parent-1",
+	})
+	drainReading(t, updates, func() bool { return !st.L3Loading && st.L3Pane.SourcePage != nil })
+
+	// 1. Verify !directMatched automatically selected sessionTabDocReads ("读取 1 个文件"), and "docs/README.md" has NO duplicate "docs/".
+	if activeSessionTab(&st.L3Pane, *st.L3Pane.Selected) != sessionTabDocReads {
+		t.Fatalf("expected !directMatched to auto-select sessionTabDocReads, got %q", activeSessionTab(&st.L3Pane, *st.L3Pane.Selected))
+	}
+	tt := ui.NewTester(a.View, winW, winH)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	if !slices.Contains(tt.Texts(), "docs/README.md") || slices.Contains(tt.Texts(), "docs/") {
+		t.Fatalf("L3 Doc Reads tab rendered duplicate docs/ suffix for docs/README.md: %v", tt.Texts())
+	}
+
+	// Switch to 问答 tab to measure 680px alignment across subagent banner, toolbar, controls, and QA cards!
+	clickProjectUI(t, tt, "问答")
+	tt.Frame()
+
+	// Expected centered 680px column inside 980px right pane (winW=1200 - sidebarW=220): X=370, W=680, Right=1050.
+	const wantLeft = 370.0
+	const wantRight = 1050.0
+
+	toolbarRect, ok := tt.Find("会话内容工具栏")
+	if !ok {
+		t.Fatalf("missing 会话内容工具栏 in L3; texts=%v", tt.Texts())
+	}
+	segRect, ok := tt.Find("会话内容类型")
+	if !ok {
+		t.Fatalf("missing 会话内容类型 segmented control in L3")
+	}
+	refreshRect, ok := tt.Find("重新读取会话")
+	if !ok {
+		t.Fatalf("missing 重新读取会话 button in L3")
+	}
+	toggleRect, ok := tt.Find("读取 1 个文件 · docs/README.md")
+	if !ok {
+		t.Fatalf("missing per-QA read paths toggle in L3; texts=%v", tt.Texts())
+	}
+	userLabelRect, ok := tt.Find("上游消息")
+	if !ok {
+		userLabelRect, ok = tt.Find("用户")
+	}
+	if !ok {
+		t.Fatalf("missing QA prompt role label in L3; texts=%v", tt.Texts())
+	}
+
+	// Check strict 680px left & right alignment (Item 5: zero double Sp10=40px shrinkage!).
+	if math.Abs(float64(toolbarRect.X)-wantLeft) > 1.0 || math.Abs(float64(toolbarRect.X+toolbarRect.W)-wantRight) > 1.0 {
+		t.Fatalf("L3 toolbar misaligned: rect=%+v, want X=%.1f..%.1f", toolbarRect, wantLeft, wantRight)
+	}
+	if math.Abs(float64(segRect.X)-wantLeft) > 1.0 {
+		t.Fatalf("L3 segmented tabs left X=%.1f, want %.1f", segRect.X, wantLeft)
+	}
+	if math.Abs(float64(refreshRect.X+refreshRect.W)-wantRight) > 1.0 {
+		t.Fatalf("L3 refresh button right X=%.1f, want %.1f", refreshRect.X+refreshRect.W, wantRight)
+	}
+	if math.Abs(float64(toggleRect.X)-wantLeft) > 1.0 || math.Abs(float64(toggleRect.X+toggleRect.W)-wantRight) > 1.0 {
+		t.Fatalf("L3 QA row width shrunk by double padding: rect=%+v, want X=%.1f..%.1f (W=680)", toggleRect, wantLeft, wantRight)
+	}
+	// QA prompt card has 16px internal horizontal padding around role label, so roleLabel.X == wantLeft + 16 + 1px border (387).
+	if userLabelRect.X < wantLeft+14 || userLabelRect.X > wantLeft+20 {
+		t.Fatalf("L3 QA prompt card text X=%.1f does not match 680px card left border %.1f + 16px pad", userLabelRect.X, wantLeft)
+	}
+
+	// Check Item 6: symmetric sp4 (16px) vertical spacing around subagentContext (< 返回主会话 banner).
+	// subagentContext has 12px (sp3) internal padding + 1px border around the 24px back button ("返回主会话"):
+	// bannerTop = backBtn.Y - 13, bannerBot = backBtn.Y + backBtn.H + 13.
+	crumbBack, ok := tt.Find("‹ 文档读取")
+	if !ok {
+		t.Fatalf("missing breadcrumb back button")
+	}
+	subBack, ok := tt.Find("返回主会话")
+	if !ok {
+		t.Fatalf("missing 返回主会话 button in subagent banner")
+	}
+	crumbBottom := (crumbBack.Y + crumbBack.H/2) + listHeaderH/2
+	bannerTop := subBack.Y - (sp3 + 1)
+	bannerBottom := subBack.Y + subBack.H + (sp3 + 1)
+	topGap := bannerTop - crumbBottom
+	botGap := toolbarRect.Y - bannerBottom
+	if math.Abs(float64(topGap-sp4)) > 2.0 || math.Abs(float64(botGap-sp4)) > 2.0 {
+		t.Fatalf("subagentContext vertical margins not symmetric sp4 (16px): topGap=%.1f botGap=%.1f (crumbBot=%.1f banner=%.1f..%.1f toolbarY=%.1f)",
+			topGap, botGap, crumbBottom, bannerTop, bannerBottom, toolbarRect.Y)
+	}
+
+	// Check Item 4: global scrolling moves header + tabs + QA together inside one full-height list!
+	scrollKey := sessionDetailScrollKey(&st.L3Pane, *st.L3Pane.Selected)
+	scroll := projectDetailScroll(&st.L3Pane, scrollKey)
+	beforeToolbarY := toolbarRect.Y
+	scroll.Y = 90
+	tt.Frame()
+	afterToolbarRect, ok := tt.Find("会话内容工具栏")
+	if !ok || afterToolbarRect.Y >= beforeToolbarY-40 {
+		t.Fatalf("L3 header did not scroll globally with body: beforeY=%.1f afterY=%.1f", beforeToolbarY, afterToolbarRect.Y)
+	}
+}
+
+func TestCaptureDocReadsVisualCheckScreenshots(t *testing.T) {
+	outDir := os.Getenv("MEMLANE_CAPTURE_DOC_READS_DIR")
+	if outDir == "" {
+		t.Skip("set MEMLANE_CAPTURE_DOC_READS_DIR to render doc-reads L2/L3 @2x visual verification PNGs")
+	}
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", outDir, err)
+	}
+	save := func(name string, a *App, tt *ui.Tester, dark bool) {
+		t.Helper()
+		a.SetAppearancePreferenceForTest(dark)
+		tt.SetScale(2)
+		tt.SetDark(dark)
+		tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+		tt.Frame()
+		tt.Frame()
+		suffix := "light"
+		if dark {
+			suffix = "dark"
+		}
+		p := filepath.Join(outDir, name+"-"+suffix+".png")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatalf("create %s: %v", p, err)
+		}
+		if err := png.Encode(f, tt.Image()); err != nil {
+			_ = f.Close()
+			t.Fatalf("encode %s: %v", p, err)
+		}
+		_ = f.Close()
+	}
+
+	daily := make([]int, 91)
+	daily[90] = 5
+	daily[89] = 3
+	daily[86] = 4
+	daily[82] = 2
+
+	for _, dark := range []bool{false, true} {
+		a := New(Config{
+			Projects: []Project{{ID: "p-vis", Name: "Memlane", Path: "/tmp/vis", Dataset: "ds-vis"}},
+		}, nil)
+		a.navigateKind("知识", 0, "文档读取")
+		proj := a.Config.Projects[0]
+		st := a.docReadsStateFor(proj)
+		st.Loaded = true
+		st.Resp = api.ProjectDocReadsResponse{
+			ProjectID: "p-vis", DatasetID: "ds-vis", TodayDate: "2026-12-15",
+			ActiveSessions30d: 24, ActiveSessions90d: 40,
+			Items: []api.ProjectDocReadItem{
+				{Path: "docs/README.md", ExistsOnDisk: true, RootSessionCount: 14, DailySessions: daily, Sessions30d: 14, Sessions90d: 18, LastReadAt30d: "2026-12-15T10:00:00Z"},
+				{Path: ".trae/skills/handoff/SKILL.md", ExistsOnDisk: true},
+			},
+		}
+
+		// 1. L2 zero-hit
+		st.Level = 2
+		st.SelectedPath = ".trae/skills/handoff/SKILL.md"
+		st.SessionsLoaded = true
+		tt := ui.NewTester(a.View, 1200, 820)
+		save("doc-reads-l2-zero", a, tt, dark)
+
+		// 2. L2 populated + copied inline feedback
+		st.SelectedPath = "docs/README.md"
+		st.SessionsTotal = 2
+		st.Sessions = []api.ProjectDocReadSessionItem{
+			{ID: "s1", DatasetID: "ds-vis", SessionID: "s1", Agent: "antigravity", Title: "收口文档读取 L3 全局滚动与 680px 对齐", ReadTurns: []int{1, 3}, LastReadAt: "2026-12-15T10:00:00Z"},
+			{ID: "s2", DatasetID: "ds-vis", SessionID: "s2", Agent: "codex", Title: "核对架构索引与模块护栏路由", ViaSubagent: true, IsSubagent: true, LastReadAt: "2026-12-14T16:20:00Z"},
+		}
+		save("doc-reads-l2-populated", a, tt, dark)
+		clickProjectUI(t, tt, docReadPromptButtonLabel)
+		save("doc-reads-l2-copied", a, tt, dark)
+
+		// 3. L3 subagent session (QA tab with expanded read paths + Doc Reads tab)
+		avail := true
+		rawSess := Item{
+			ID: "s2", Dataset: "ds-vis", Kind: "会话", Title: "收口文档读取 L3 全局滚动与 680px 对齐",
+			Date: "2026-12-15T10:00:00Z", ParentTitle: "主控会话：全局视觉与交互打磨",
+			Session: &Session{
+				ID: "s2", Dataset: "ds-vis", User: "agy", Agent: "agy", AgentKind: "antigravity",
+				ArchiveBacked: true, IsSubagent: true, ParentSessionID: "s-parent",
+			},
+		}
+		item, page := sessionItemFromHistoryPage(rawSess, SessionHistoryPage{
+			Paging: true, Limit: 20, ParentLabel: "主控会话：全局视觉与交互打磨",
+			SessionDetail: SessionDetail{
+				Session: *rawSess.Session, Label: rawSess.Title, Count: 2, HistoryAvailable: &avail, SessionRecallsRecorded: true,
+				SessionRecalls: []api.SessionRecallHit{{DatasetID: "ds-vis", DocumentID: "m1", Title: "三栏与单栏阅读区统一 680px 正文最大宽度"}},
+				QAs: []QA{
+					{
+						ID: "q1", ArchiveID: "a1",
+						Question:          "检查文档读取 L3 的滚动条为什么只有半截，以及子会话返回横幅为什么贴着 Gemini App 图标？",
+						Answer:            "已定位根因：将头部与问答列表统一收拢进全宽 `VirtualizedList`，保证滚动条贴紧窗口最右侧，且所有行严格居中对齐 `680px`。",
+						ReadPaths:         []string{"docs/README.md", "app/AGENTS.md"},
+						SubagentReadPaths: []string{"docs/design/visual-standards-v4-20261120.md"},
+					},
+					{
+						ID: "q2", ArchiveID: "a2",
+						Question:  "顺便确认 `docs/README.md` 在文件列表里不会重复显示 `docs/` 后缀。",
+						Answer:    "已修复 `docIdentityNameAndDir`，一级子目录同名标识文档不再重复输出目录后缀。",
+						ReadPaths: []string{"docs/README.md"},
+					},
+				},
+			},
+		})
+		st.Level = 3
+		st.SelectedSession = &st.Sessions[0]
+		st.PromptCopiedKey, st.PromptCopiedAt = "", time.Time{}
+		st.L3Pane = pane{
+			Selected:          &item,
+			SourcePage:        page,
+			HighlightReadPath: "docs/README.md",
+			Tools:             map[string]bool{item.Key() + "/rp/q:q1": true},
+		}
+		save("doc-reads-l3-subagent-qa", a, tt, dark)
+		clickProjectUI(t, tt, "读取 3 个文件")
+		save("doc-reads-l3-subagent-files", a, tt, dark)
+		a.cancelAndResetPanes()
 	}
 }
