@@ -83,6 +83,7 @@ type piOpenTurn struct {
 	PendingCalls        map[string]pendingToolCall
 	ToolSummaries       []ToolCallSummary
 	Traces              []ParsedToolTrace
+	ReadCandidates      []RawReadCandidate
 }
 
 func parsePiStream(st *streamState) error {
@@ -102,6 +103,7 @@ func parsePiStream(st *streamState) error {
 		}
 		defer func() { open = nil }()
 		if open.Interrupted || open.Question == "" || open.Answer == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		var msgID string
@@ -114,16 +116,17 @@ func parsePiStream(st *streamState) error {
 			endOff = open.AnswerEndOff
 		}
 		turn := ParsedTurn{
-			TurnID:        open.EntryID,
-			MessageID:     msgID,
-			PromptRole:    PromptRoleUser,
-			Question:      open.Question,
-			Answer:        open.Answer,
-			PromptAt:      open.PromptAt,
-			AnswerAt:      cmp.Or(open.AnswerAt, open.PromptAt),
-			ToolCount:     len(open.ToolSummaries),
-			ToolSummary:   open.ToolSummaries,
-			EndByteOffset: endOff,
+			TurnID:            open.EntryID,
+			MessageID:         msgID,
+			PromptRole:        PromptRoleUser,
+			Question:          open.Question,
+			Answer:            open.Answer,
+			PromptAt:          open.PromptAt,
+			AnswerAt:          cmp.Or(open.AnswerAt, open.PromptAt),
+			ToolCount:         len(open.ToolSummaries),
+			ToolSummary:       open.ToolSummaries,
+			RawReadCandidates: open.ReadCandidates,
+			EndByteOffset:     endOff,
 		}
 		return st.emitTurn(turn, open.Traces)
 	}
@@ -199,6 +202,7 @@ func parsePiStream(st *streamState) error {
 						return err
 					}
 				} else {
+					st.appendTrailingReadCandidates(open.ReadCandidates)
 					if err := st.emitTraces(open.Traces); err != nil {
 						return err
 					}
@@ -221,6 +225,8 @@ func parsePiStream(st *streamState) error {
 			stopReason := stringField(msg, "stopReason", "stop_reason")
 			if stopReason == "aborted" || stopReason == "error" {
 				open.Interrupted = true
+				st.appendTrailingReadCandidates(open.ReadCandidates)
+				open.ReadCandidates = nil
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -296,12 +302,18 @@ func parsePiStream(st *streamState) error {
 				EventAt:       callStamp,
 				EndByteOffset: line.endOff,
 			})
+			if status == ToolStatusError {
+				st.seenError = true
+			} else if cand, ok := extractRawReadCandidate(toolName, params, st.meta.WorkspacePath, st.seenError); ok {
+				open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
+			}
 		}
 	}
 
 	st.partialTail = lr.partialTail
 	if open != nil {
 		if open.Interrupted {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			if err := st.emitTraces(open.Traces); err != nil {
 				return err
 			}
@@ -311,6 +323,7 @@ func parsePiStream(st *streamState) error {
 				return err
 			}
 		} else {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}

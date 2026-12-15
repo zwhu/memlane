@@ -255,6 +255,7 @@ type pendingToolCall struct {
 	Name    string
 	Params  map[string]any
 	EventAt string
+	CWD     string
 }
 
 type codexOpenTurn struct {
@@ -273,6 +274,7 @@ type codexOpenTurn struct {
 	PendingCalls        map[string]pendingToolCall
 	ToolSummaries       []ToolCallSummary
 	Traces              []ParsedToolTrace
+	ReadCandidates      []RawReadCandidate
 }
 
 func parseCodexStream(st *streamState) error {
@@ -284,7 +286,11 @@ func parseCodexStream(st *streamState) error {
 		return err
 	}
 
-	var open *codexOpenTurn
+	var (
+		open                 *codexOpenTurn
+		currentCWD           = st.meta.WorkspacePath
+		trailingPendingCalls = make(map[string]pendingToolCall)
+	)
 
 	commitOpen := func(endOff int64) error {
 		if open == nil {
@@ -292,6 +298,7 @@ func parseCodexStream(st *streamState) error {
 		}
 		defer func() { open = nil }()
 		if open.Interrupted || open.Answer == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		question := open.Question
@@ -301,6 +308,7 @@ func parseCodexStream(st *streamState) error {
 			promptRole = PromptRoleSystem
 		}
 		if question == "" {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			return st.emitTraces(open.Traces)
 		}
 		msgID := codexTurnMessageID(st.meta.SessionID, open.TurnID, open.ItemID, open.PromptAt, question, open.Answer)
@@ -308,16 +316,17 @@ func parseCodexStream(st *streamState) error {
 			endOff = open.AnswerEndOff
 		}
 		turn := ParsedTurn{
-			TurnID:        open.TurnID,
-			MessageID:     msgID,
-			PromptRole:    promptRole,
-			Question:      question,
-			Answer:        open.Answer,
-			PromptAt:      open.PromptAt,
-			AnswerAt:      cmp.Or(open.AnswerAt, open.PromptAt),
-			ToolCount:     len(open.ToolSummaries),
-			ToolSummary:   open.ToolSummaries,
-			EndByteOffset: endOff,
+			TurnID:            open.TurnID,
+			MessageID:         msgID,
+			PromptRole:        promptRole,
+			Question:          question,
+			Answer:            open.Answer,
+			PromptAt:          open.PromptAt,
+			AnswerAt:          cmp.Or(open.AnswerAt, open.PromptAt),
+			ToolCount:         len(open.ToolSummaries),
+			ToolSummary:       open.ToolSummaries,
+			RawReadCandidates: open.ReadCandidates,
+			EndByteOffset:     endOff,
 		}
 		return st.emitTurn(turn, open.Traces)
 	}
@@ -341,6 +350,7 @@ func parseCodexStream(st *streamState) error {
 					return err
 				}
 			} else {
+				st.appendTrailingReadCandidates(open.ReadCandidates)
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -425,6 +435,9 @@ func parseCodexStream(st *streamState) error {
 				if st.meta.WorkspacePath == "" && hdr.WorkspacePath != "" {
 					st.meta.WorkspacePath = hdr.WorkspacePath
 				}
+				if currentCWD == "" && hdr.WorkspacePath != "" {
+					currentCWD = hdr.WorkspacePath
+				}
 				if st.meta.ParentSessionID == "" && hdr.ParentSessionID != "" {
 					st.meta.ParentSessionID = hdr.ParentSessionID
 					st.meta.SubagentRole = hdr.SubagentRole
@@ -432,8 +445,13 @@ func parseCodexStream(st *streamState) error {
 			}
 			continue
 		case "turn_context":
-			if payload, _ := rec["payload"].(jsonObject); payload != nil && st.meta.WorkspacePath == "" {
-				st.meta.WorkspacePath = cleanAbsPath(stringField(payload, "cwd"))
+			if payload, _ := rec["payload"].(jsonObject); payload != nil {
+				if cwd := cleanAbsPath(stringField(payload, "cwd")); cwd != "" {
+					currentCWD = cwd
+					if st.meta.WorkspacePath == "" {
+						st.meta.WorkspacePath = cwd
+					}
+				}
 			}
 			continue
 		case "event_msg", "response_item":
@@ -498,6 +516,7 @@ func parseCodexStream(st *streamState) error {
 				if rawArgs == nil {
 					rawArgs = payload["input"]
 				}
+				callCWD := cmp.Or(currentCWD, st.meta.WorkspacePath)
 				if open == nil && isNonBTWSubagent(st.meta.ParentSessionID, st.meta.SubagentRole) && st.nextTurnIndex == 0 {
 					open = &codexOpenTurn{
 						StartOff:     line.startOff,
@@ -513,12 +532,39 @@ func parseCodexStream(st *streamState) error {
 							Name:    name,
 							Params:  coerceParamsMap(rawArgs),
 							EventAt: normStamp,
+							CWD:     callCWD,
 						}
+					}
+				} else if open == nil && callID != "" {
+					trailingPendingCalls[callID] = pendingToolCall{
+						CallID:  callID,
+						Name:    name,
+						Params:  coerceParamsMap(rawArgs),
+						EventAt: normStamp,
+						CWD:     callCWD,
 					}
 				}
 			case "function_call_output", "custom_tool_call_output":
 				callID := stringField(payload, "call_id", "id")
-				if open == nil || callID == "" {
+				if callID == "" {
+					continue
+				}
+				if open == nil {
+					call, exists := trailingPendingCalls[callID]
+					if !exists {
+						continue
+					}
+					delete(trailingPendingCalls, callID)
+					if isSelfCaptureTool(call.Name) {
+						continue
+					}
+					output := decodeMaybeJSONValue(payload["output"])
+					status, _ := classifyToolResultStatus(agents.HostCodex, call.Name, call.Params, output, false, "")
+					if status == ToolStatusError || isPlainTextToolError(output) {
+						st.seenError = true
+					} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, currentCWD, st.meta.WorkspacePath), st.seenError); ok {
+						st.appendTrailingReadCandidates([]RawReadCandidate{cand})
+					}
 					continue
 				}
 				call, exists := open.PendingCalls[callID]
@@ -547,6 +593,11 @@ func parseCodexStream(st *streamState) error {
 					EventAt:       cmp.Or(normStamp, call.EventAt),
 					EndByteOffset: line.endOff,
 				})
+				if status == ToolStatusError || isPlainTextToolError(output) {
+					st.seenError = true
+				} else if cand, ok := extractRawReadCandidate(call.Name, call.Params, cmp.Or(call.CWD, currentCWD, st.meta.WorkspacePath), st.seenError); ok {
+					open.ReadCandidates = appendRawReadCandidate(open.ReadCandidates, cand)
+				}
 			}
 			continue
 		}
@@ -604,6 +655,8 @@ func parseCodexStream(st *streamState) error {
 		case "turn_aborted":
 			if open != nil {
 				open.Interrupted = true
+				st.appendTrailingReadCandidates(open.ReadCandidates)
+				open.ReadCandidates = nil
 				if err := st.emitTraces(open.Traces); err != nil {
 					return err
 				}
@@ -615,6 +668,7 @@ func parseCodexStream(st *streamState) error {
 	st.partialTail = lr.partialTail
 	if open != nil {
 		if open.Interrupted {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			if err := st.emitTraces(open.Traces); err != nil {
 				return err
 			}
@@ -624,6 +678,7 @@ func parseCodexStream(st *streamState) error {
 				return err
 			}
 		} else {
+			st.appendTrailingReadCandidates(open.ReadCandidates)
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
 		}

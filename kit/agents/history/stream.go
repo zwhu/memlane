@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,7 +27,10 @@ import (
 
 type jsonObject = map[string]any
 
-const interruptedMarker = "[Request interrupted by user"
+const (
+	interruptedMarker     = "[Request interrupted by user"
+	maxTurnReadCandidates = 128
+)
 
 var (
 	uuidPattern     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -240,6 +244,7 @@ type streamState struct {
 	nextTraceIndex      int
 	lastMessageID       string
 	lastEventAt         string
+	seenError           bool
 	diagnostics         ParseDiagnostics
 }
 
@@ -935,6 +940,255 @@ func isBenignExitOneCommand(params map[string]any) bool {
 	default:
 		return false
 	}
+}
+
+func (st *streamState) appendTrailingReadCandidates(cands []RawReadCandidate) {
+	for _, cand := range cands {
+		if len(st.meta.TrailingReadCandidates) >= maxTurnReadCandidates {
+			return
+		}
+		st.meta.TrailingReadCandidates = append(st.meta.TrailingReadCandidates, cand)
+	}
+}
+
+func appendRawReadCandidate(dst []RawReadCandidate, cand RawReadCandidate) []RawReadCandidate {
+	if len(dst) >= maxTurnReadCandidates {
+		return dst
+	}
+	return append(dst, cand)
+}
+
+func appendTrailingCandidatesBounded(dst []RawReadCandidate, cands []RawReadCandidate) []RawReadCandidate {
+	for _, cand := range cands {
+		if len(dst) >= maxTurnReadCandidates {
+			return dst
+		}
+		dst = append(dst, cand)
+	}
+	return dst
+}
+
+var (
+	rawCandidatePathKeys = []string{
+		"path",
+		"file_path",
+		"filepath",
+		"target_file",
+		"targetfile",
+		"file",
+		"filename",
+		"absolute_path",
+		"absolutepath",
+		"notebook_path",
+		"notebookpath",
+	}
+	rawCandidatePathSliceKeys = []string{
+		"paths",
+		"file_paths",
+		"filepaths",
+		"files",
+	}
+	rawCandidateCommandKeys = []string{
+		"command",
+		"cmd",
+		"command_line",
+		"commandline",
+		"input",
+	}
+	rawCandidateCWDKeys = []string{
+		"cwd",
+		"workdir",
+		"working_directory",
+		"workingdirectory",
+		"working_dir",
+		"workingdir",
+	}
+)
+
+func extractRawReadCandidate(toolName string, params map[string]any, fallbackCWD string, afterError bool) (RawReadCandidate, bool) {
+	toolName = strings.TrimSpace(toolName)
+	if toolName == "" || isSelfCaptureTool(toolName) || len(params) == 0 {
+		return RawReadCandidate{}, false
+	}
+
+	lower := make(map[string]any, len(params))
+	for k, v := range params {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" {
+			continue
+		}
+		if _, exists := lower[lk]; !exists || k == lk {
+			lower[lk] = v
+		}
+	}
+
+	var pathArgs []string
+	addPath := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || slices.Contains(pathArgs, trimmed) {
+			return
+		}
+		pathArgs = append(pathArgs, trimmed)
+	}
+
+	for _, key := range rawCandidatePathKeys {
+		if val, ok := lower[key].(string); ok {
+			addPath(val)
+		}
+	}
+	for _, key := range rawCandidatePathSliceKeys {
+		switch items := lower[key].(type) {
+		case []string:
+			for _, item := range items {
+				addPath(item)
+			}
+		case []any:
+			for _, item := range items {
+				if s, ok := item.(string); ok {
+					addPath(s)
+				}
+			}
+		}
+	}
+
+	var command string
+	for _, key := range rawCandidateCommandKeys {
+		val, exists := lower[key]
+		if !exists || val == nil {
+			continue
+		}
+		if s, ok := val.(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				command = trimmed
+				break
+			}
+			continue
+		}
+		if key == "input" {
+			continue
+		}
+		if parts := stringSliceValue(val); len(parts) > 0 {
+			command = strings.Join(parts, " ")
+			break
+		}
+	}
+
+	if len(pathArgs) == 0 && command == "" {
+		return RawReadCandidate{}, false
+	}
+
+	var paramCWD string
+	for _, key := range rawCandidateCWDKeys {
+		if s, ok := lower[key].(string); ok {
+			if abs := cleanAbsPath(s); abs != "" {
+				paramCWD = abs
+				break
+			}
+		}
+	}
+
+	return RawReadCandidate{
+		ToolName:   toolName,
+		Command:    command,
+		PathArgs:   pathArgs,
+		CWD:        cmp.Or(paramCWD, cleanAbsPath(fallbackCWD)),
+		AfterError: afterError,
+	}, true
+}
+
+func stringSliceValue(raw any) []string {
+	switch list := raw.(type) {
+	case []string:
+		var out []string
+		for _, item := range list {
+			if s := strings.TrimSpace(item); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	case []any:
+		var out []string
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				if trimmed := strings.TrimSpace(s); trimmed != "" {
+					out = append(out, trimmed)
+				}
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func isPlainTextToolError(result any) bool {
+	switch v := result.(type) {
+	case string:
+		return isExplicitErrorText(v)
+	case jsonObject:
+		if s, ok := v["output"].(string); ok {
+			return isExplicitErrorText(s)
+		}
+	}
+	return false
+}
+
+func isExplicitErrorText(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "Error:") || strings.HasPrefix(trimmed, "ERROR:") {
+		return true
+	}
+	linesChecked := 0
+	for line := range strings.SplitSeq(trimmed, "\n") {
+		if linesChecked >= 4 {
+			break
+		}
+		cur := strings.TrimSpace(line)
+		if cur == "" {
+			continue
+		}
+		linesChecked++
+		lower := strings.ToLower(cur)
+		for _, prefix := range []string{
+			"command exited with code ",
+			"process exited with code ",
+			"exit code: ",
+			"exit status ",
+		} {
+			if rest, ok := strings.CutPrefix(lower, prefix); ok {
+				if code, parsed := parseLeadingInt(rest); parsed {
+					return code != 0
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseLeadingInt(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, false
+	}
+	end := 0
+	if s[0] == '-' || s[0] == '+' {
+		end = 1
+	}
+	startDigits := end
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
+	}
+	if end == startDigits {
+		return 0, false
+	}
+	n, err := strconv.Atoi(s[:end])
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func decodeJSONLine(raw []byte) (jsonObject, bool) {

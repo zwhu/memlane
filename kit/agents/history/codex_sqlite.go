@@ -447,6 +447,7 @@ func parseCodexSQLiteThread(
 		lastMessageID  string
 		lastEventAt    string
 		hasOpenTurn    bool
+		seenError      bool
 		diag           ParseDiagnostics
 	)
 	emitMeta := func() error {
@@ -477,6 +478,32 @@ func parseCodexSQLiteThread(
 		diag.LinesRead++
 		if !strings.EqualFold(turn.Status, "completed") {
 			hasOpenTurn = true
+			for _, it := range itemsByTurn[turn.TurnID] {
+				var obj jsonObject
+				if trimmed := strings.TrimSpace(it.Payload); trimmed != "" {
+					if !decodeJSONObjectInto(trimmed, &obj) {
+						continue
+					}
+				}
+				if obj == nil {
+					obj = jsonObject{}
+				}
+				itemType := strings.ToLower(strings.TrimSpace(cmp.Or(it.ItemType, stringField(obj, "type"))))
+				switch itemType {
+				case "commandexecution", "filechange", "mcptoolcall", "dynamictoolcall", "collabagenttoolcall":
+					tr, _, ok := parseSQLiteCodexToolItem(kind, itemType, it, obj)
+					if !ok {
+						continue
+					}
+					if tr.Status == ToolStatusError || isPlainTextToolError(tr.Result) {
+						seenError = true
+						continue
+					}
+					if cand, ok := extractRawReadCandidate(tr.ToolName, tr.Params, meta.WorkspacePath, seenError); ok {
+						meta.TrailingReadCandidates = appendRawReadCandidate(meta.TrailingReadCandidates, cand)
+					}
+				}
+			}
 			continue
 		}
 		observeTime(turn.StartedAt)
@@ -484,14 +511,15 @@ func parseCodexSQLiteThread(
 
 		turnItems := itemsByTurn[turn.TurnID]
 		var (
-			question      string
-			promptRole    = PromptRoleUser
-			promptAt      = turn.StartedAt
-			finalAnswer   string
-			fallbackAns   string
-			answerAt      = turn.CompletedAt
-			toolSummaries []ToolCallSummary
-			traces        []ParsedToolTrace
+			question       string
+			promptRole     = PromptRoleUser
+			promptAt       = turn.StartedAt
+			finalAnswer    string
+			fallbackAns    string
+			answerAt       = turn.CompletedAt
+			toolSummaries  []ToolCallSummary
+			traces         []ParsedToolTrace
+			readCandidates []RawReadCandidate
 		)
 
 		for _, it := range turnItems {
@@ -538,6 +566,11 @@ func parseCodexSQLiteThread(
 				if ok {
 					toolSummaries = append(toolSummaries, summary)
 					traces = append(traces, tr)
+					if tr.Status == ToolStatusError || isPlainTextToolError(tr.Result) {
+						seenError = true
+					} else if cand, ok := extractRawReadCandidate(tr.ToolName, tr.Params, meta.WorkspacePath, seenError); ok {
+						readCandidates = appendRawReadCandidate(readCandidates, cand)
+					}
 				}
 			}
 		}
@@ -554,16 +587,17 @@ func parseCodexSQLiteThread(
 		if question != "" && answer != "" {
 			msgID := codexTurnMessageID(meta.SessionID, turn.TurnID, "", promptAt, question, answer)
 			pt := ParsedTurn{
-				TurnIndex:   nextTurnIndex,
-				TurnID:      turn.TurnID,
-				MessageID:   msgID,
-				PromptRole:  promptRole,
-				Question:    question,
-				Answer:      answer,
-				PromptAt:    promptAt,
-				AnswerAt:    cmp.Or(answerAt, promptAt),
-				ToolCount:   len(toolSummaries),
-				ToolSummary: toolSummaries,
+				TurnIndex:         nextTurnIndex,
+				TurnID:            turn.TurnID,
+				MessageID:         msgID,
+				PromptRole:        promptRole,
+				Question:          question,
+				Answer:            answer,
+				PromptAt:          promptAt,
+				AnswerAt:          cmp.Or(answerAt, promptAt),
+				ToolCount:         len(toolSummaries),
+				ToolSummary:       toolSummaries,
+				RawReadCandidates: readCandidates,
 			}
 			nextTurnIndex++
 			lastMessageID = msgID
@@ -573,6 +607,8 @@ func parseCodexSQLiteThread(
 					return ParseResult{}, err
 				}
 			}
+		} else if len(readCandidates) > 0 {
+			meta.TrailingReadCandidates = appendTrailingCandidatesBounded(meta.TrailingReadCandidates, readCandidates)
 		}
 		if opts.IncludeToolTraces && cb.OnTrace != nil {
 			for _, tr := range traces {

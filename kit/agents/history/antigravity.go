@@ -893,12 +893,76 @@ func antigravityTurnMessageID(convUUID string, promptStep, answerStep *int, ques
 	return fmt.Sprintf("turn:%s%d:%d", prefix, *promptStep, *answerStep)
 }
 
+func decodeAntigravityToolArgs(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		switch tv := v.(type) {
+		case string:
+			trimmed := strings.TrimSpace(tv)
+			if strings.HasPrefix(trimmed, "[") {
+				var rawList []any
+				if json.Unmarshal([]byte(trimmed), &rawList) == nil {
+					decodedList := make([]string, 0, len(rawList))
+					for _, elem := range rawList {
+						if ds := decodeAntigravityToolArgString(elem); ds != "" {
+							decodedList = append(decodedList, ds)
+						}
+					}
+					out[k] = decodedList
+					continue
+				}
+			}
+			out[k] = decodeAntigravityToolArgString(tv)
+		case []any:
+			decodedList := make([]string, 0, len(tv))
+			for _, elem := range tv {
+				if ds := decodeAntigravityToolArgString(elem); ds != "" {
+					decodedList = append(decodedList, ds)
+				}
+			}
+			out[k] = decodedList
+		case []string:
+			decodedList := make([]string, 0, len(tv))
+			for _, elem := range tv {
+				if ds := decodeAntigravityToolArgString(elem); ds != "" {
+					decodedList = append(decodedList, ds)
+				}
+			}
+			out[k] = decodedList
+		default:
+			out[k] = v
+		}
+	}
+	return out
+}
+
+type agyToolOutcome struct {
+	IsError bool
+}
+
+type agyToolStep struct {
+	StepIndex          *int
+	ToolCalls          []agyToolCall
+	NeedsFullToolCalls bool
+	Outcomes           []agyToolOutcome
+	CWD                string
+}
+
+type agyStepBatch struct {
+	pendingIdx int
+	steps      []*agyToolStep
+}
+
 type agyPendingTurn struct {
-	ChildMode     bool
-	PromptRec     agyRecord
-	AnswerRec     agyRecord
-	ToolSummaries []ToolCallSummary
-	EndByteOffset int64
+	ChildMode         bool
+	PromptRec         agyRecord
+	AnswerRec         agyRecord
+	ToolSummaries     []ToolCallSummary
+	RawReadCandidates []RawReadCandidate
+	EndByteOffset     int64
 }
 
 type agyOpenTurn struct {
@@ -913,6 +977,7 @@ type agyOpenTurn struct {
 	TerminalAtEOF      bool
 	HasInProgress      bool
 	ToolSummaries      []ToolCallSummary
+	ToolSteps          []*agyToolStep
 }
 
 func parseAntigravityStream(st *streamState) error {
@@ -962,9 +1027,23 @@ func parseAntigravityStream(st *streamState) error {
 	}
 
 	var (
-		open    *agyOpenTurn
-		pending []agyPendingTurn
+		open            *agyOpenTurn
+		pending         []agyPendingTurn
+		batches         []agyStepBatch
+		orphanToolSteps []*agyToolStep
+		activeToolStep  *agyToolStep
 	)
+
+	flushOrphans := func() {
+		if len(orphanToolSteps) == 0 {
+			return
+		}
+		batches = append(batches, agyStepBatch{
+			pendingIdx: -1,
+			steps:      orphanToolSteps,
+		})
+		orphanToolSteps = nil
+	}
 
 	queueOpen := func(allowNonTerminalPreamble bool) {
 		if open == nil {
@@ -977,12 +1056,24 @@ func parseAntigravityStream(st *streamState) error {
 			endOff = open.PreambleEndOff
 		}
 		if ans != nil {
+			idx := len(pending)
 			pending = append(pending, agyPendingTurn{
 				ChildMode:     open.ChildMode,
 				PromptRec:     open.PromptRec,
 				AnswerRec:     *ans,
 				ToolSummaries: open.ToolSummaries,
 				EndByteOffset: endOff,
+			})
+			if len(open.ToolSteps) > 0 {
+				batches = append(batches, agyStepBatch{
+					pendingIdx: idx,
+					steps:      open.ToolSteps,
+				})
+			}
+		} else if len(open.ToolSteps) > 0 {
+			batches = append(batches, agyStepBatch{
+				pendingIdx: -1,
+				steps:      open.ToolSteps,
 			})
 		}
 		open = nil
@@ -1024,7 +1115,17 @@ func parseAntigravityStream(st *streamState) error {
 			}
 		}
 
+		if rec.Source == "MODEL" && rec.Type == "GENERIC" {
+			if activeToolStep != nil {
+				isErr := strings.EqualFold(rec.Status, "ERROR") || isExplicitErrorText(rec.Content)
+				activeToolStep.Outcomes = append(activeToolStep.Outcomes, agyToolOutcome{IsError: isErr})
+			}
+			continue
+		}
+
 		if rec.Source == "USER_EXPLICIT" && rec.Type == "USER_INPUT" && rec.Status == "DONE" {
+			activeToolStep = nil
+			flushOrphans()
 			// Any explicit human input puts this session in human/btw turn mode.
 			childSession = false
 			if open != nil {
@@ -1039,12 +1140,14 @@ func parseAntigravityStream(st *streamState) error {
 		}
 
 		if childSession && rec.Type == "SYSTEM_MESSAGE" && rec.Status == "DONE" {
+			activeToolStep = nil
 			sender := extractAntigravityMessageSender(rec.Content)
 			body := extractAntigravitySystemBody(rec.Content)
 			if sender != "" && body != "" && !strings.EqualFold(normalizeAntigravitySessionID(sender), st.meta.SessionID) {
 				stub := isAntigravitySwarmWakeupStub(body)
 				switch {
 				case open == nil:
+					flushOrphans()
 					open = &agyOpenTurn{
 						StartOff:           line.startOff,
 						ChildMode:          true,
@@ -1068,12 +1171,30 @@ func parseAntigravityStream(st *streamState) error {
 		}
 
 		if rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" {
-			if open == nil {
+			activeToolStep = nil
+			if rec.Status != "DONE" {
+				if open != nil {
+					open.HasInProgress = true
+					open.TerminalAtEOF = false
+				}
 				continue
 			}
-			if rec.Status != "DONE" {
-				open.HasInProgress = true
-				open.TerminalAtEOF = false
+			needsFullTools := slices.Contains(rec.TruncatedFields, "tool_calls") && rec.StepIndex != nil
+			if len(rec.ToolCalls) > 0 || needsFullTools {
+				step := &agyToolStep{
+					StepIndex:          rec.StepIndex,
+					ToolCalls:          rec.ToolCalls,
+					NeedsFullToolCalls: needsFullTools,
+					CWD:                st.meta.WorkspacePath,
+				}
+				activeToolStep = step
+				if open != nil {
+					open.ToolSteps = append(open.ToolSteps, step)
+				} else {
+					orphanToolSteps = append(orphanToolSteps, step)
+				}
+			}
+			if open == nil {
 				continue
 			}
 			open.HasInProgress = false
@@ -1119,22 +1240,31 @@ func parseAntigravityStream(st *streamState) error {
 	}
 
 	st.partialTail = lr.partialTail
+	flushOrphans()
 	if open != nil {
 		if open.BestAnswer != nil && open.TerminalAtEOF && !open.HasInProgress && !st.partialTail {
 			queueOpen(false)
 		} else {
 			st.hasOpenTurn = true
 			st.openTurnStartOffset = open.StartOff
+			if len(open.ToolSteps) > 0 {
+				batches = append(batches, agyStepBatch{
+					pendingIdx: -1,
+					steps:      open.ToolSteps,
+				})
+			}
 		}
 	}
 
-	if len(pending) == 0 {
+	if len(pending) == 0 && len(batches) == 0 {
 		return nil
 	}
 
-	if err := untruncateAntigravityPendingTurns(st.ctx, st.src, st.maxLineBytes, pending); err != nil {
+	if err := untruncateAntigravityPendingTurns(st.ctx, st.src, st.maxLineBytes, pending, batches); err != nil {
 		return err
 	}
+
+	resolveAntigravityReadCandidates(st, pending, batches)
 
 	for _, item := range pending {
 		var question, answer, promptRole string
@@ -1151,6 +1281,7 @@ func parseAntigravityStream(st *streamState) error {
 			answer = strings.TrimSpace(item.AnswerRec.Content)
 		}
 		if question == "" || answer == "" {
+			st.appendTrailingReadCandidates(item.RawReadCandidates)
 			continue
 		}
 		promptAt := normalizeTimestamp(item.PromptRec.CreatedAt)
@@ -1161,16 +1292,17 @@ func parseAntigravityStream(st *streamState) error {
 			turnID = fmt.Sprintf("%d:%d", *item.PromptRec.StepIndex, *item.AnswerRec.StepIndex)
 		}
 		turn := ParsedTurn{
-			TurnID:        turnID,
-			MessageID:     msgID,
-			PromptRole:    promptRole,
-			Question:      question,
-			Answer:        answer,
-			PromptAt:      promptAt,
-			AnswerAt:      answerAt,
-			ToolCount:     len(item.ToolSummaries),
-			ToolSummary:   item.ToolSummaries,
-			EndByteOffset: item.EndByteOffset,
+			TurnID:            turnID,
+			MessageID:         msgID,
+			PromptRole:        promptRole,
+			Question:          question,
+			Answer:            answer,
+			PromptAt:          promptAt,
+			AnswerAt:          answerAt,
+			ToolCount:         len(item.ToolSummaries),
+			ToolSummary:       item.ToolSummaries,
+			RawReadCandidates: item.RawReadCandidates,
+			EndByteOffset:     item.EndByteOffset,
 		}
 		if err := st.emitTurn(turn, nil); err != nil {
 			return err
@@ -1179,17 +1311,101 @@ func parseAntigravityStream(st *streamState) error {
 	return nil
 }
 
-func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxLineBytes int64, pending []agyPendingTurn) error {
-	wantSteps := make(map[int]bool)
-	for _, item := range pending {
-		if len(item.PromptRec.TruncatedFields) > 0 && item.PromptRec.StepIndex != nil {
-			wantSteps[*item.PromptRec.StepIndex] = true
+func resolveAntigravityReadCandidates(st *streamState, pending []agyPendingTurn, batches []agyStepBatch) {
+	for _, batch := range batches {
+		isTrailing := batch.pendingIdx < 0 || batch.pendingIdx >= len(pending)
+		addCandidate := func(cand RawReadCandidate) {
+			if isTrailing {
+				st.appendTrailingReadCandidates([]RawReadCandidate{cand})
+			} else {
+				pending[batch.pendingIdx].RawReadCandidates = appendRawReadCandidate(pending[batch.pendingIdx].RawReadCandidates, cand)
+			}
 		}
-		if len(item.AnswerRec.TruncatedFields) > 0 && item.AnswerRec.StepIndex != nil {
-			wantSteps[*item.AnswerRec.StepIndex] = true
+
+		for _, step := range batch.steps {
+			fallbackCWD := cmp.Or(step.CWD, st.meta.WorkspacePath)
+			m := len(step.ToolCalls)
+			k := len(step.Outcomes)
+			anyErr := slices.ContainsFunc(step.Outcomes, func(o agyToolOutcome) bool { return o.IsError })
+
+			if m == 0 {
+				if anyErr {
+					st.seenError = true
+				}
+				continue
+			}
+
+			if k == m {
+				for i, tc := range step.ToolCalls {
+					if isSelfCaptureTool(tc.Name) {
+						continue
+					}
+					if step.Outcomes[i].IsError {
+						st.seenError = true
+						continue
+					}
+					decoded := decodeAntigravityToolArgs(tc.Args)
+					if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, st.seenError); ok {
+						addCandidate(cand)
+					}
+				}
+				continue
+			}
+
+			// Mismatched ToolCalls vs GENERIC outcomes count.
+			if anyErr {
+				// Conservatively skip all candidates in this step and mark session error.
+				st.seenError = true
+				continue
+			}
+			limit := m
+			if k > 0 {
+				limit = min(k, m)
+			} else if isTrailing {
+				// Unclosed trailing step with zero GENERIC records has no completed tool outcomes.
+				continue
+			}
+			for i := range limit {
+				tc := step.ToolCalls[i]
+				if isSelfCaptureTool(tc.Name) {
+					continue
+				}
+				decoded := decodeAntigravityToolArgs(tc.Args)
+				if cand, ok := extractRawReadCandidate(tc.Name, decoded, fallbackCWD, st.seenError); ok {
+					addCandidate(cand)
+				}
+			}
 		}
 	}
-	if len(wantSteps) == 0 {
+}
+
+type agyStepIndexPeek struct {
+	StepIndex *int `json:"step_index"`
+}
+
+type agyToolCallsOnlyRecord struct {
+	ToolCalls []agyToolCall `json:"tool_calls"`
+}
+
+func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxLineBytes int64, pending []agyPendingTurn, batches []agyStepBatch) error {
+	wantFullSteps := make(map[int]bool)
+	for _, item := range pending {
+		if len(item.PromptRec.TruncatedFields) > 0 && item.PromptRec.StepIndex != nil {
+			wantFullSteps[*item.PromptRec.StepIndex] = true
+		}
+		if len(item.AnswerRec.TruncatedFields) > 0 && item.AnswerRec.StepIndex != nil {
+			wantFullSteps[*item.AnswerRec.StepIndex] = true
+		}
+	}
+	wantToolCallSteps := make(map[int]bool)
+	for _, batch := range batches {
+		for _, step := range batch.steps {
+			if step.NeedsFullToolCalls && step.StepIndex != nil {
+				wantToolCallSteps[*step.StepIndex] = true
+			}
+		}
+	}
+	if len(wantFullSteps) == 0 && len(wantToolCallSteps) == 0 {
 		return nil
 	}
 
@@ -1234,8 +1450,9 @@ func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxL
 		return nil
 	}
 	lr := newJSONLLineReader(f, 0, maxLineBytes)
-	found := make(map[int]agyRecord, len(wantSteps))
-	for len(found) < len(wantSteps) {
+	foundFull := make(map[int]agyRecord, len(wantFullSteps))
+	foundToolCalls := make(map[int][]agyToolCall, len(wantToolCallSteps))
+	for len(foundFull) < len(wantFullSteps) || len(foundToolCalls) < len(wantToolCallSteps) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -1246,14 +1463,33 @@ func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxL
 		if line.oversized || len(bytes.TrimSpace(line.raw)) == 0 {
 			continue
 		}
-		var rec agyRecord
-		if json.Unmarshal(line.raw, &rec) != nil || rec.StepIndex == nil {
+		var peek agyStepIndexPeek
+		if json.Unmarshal(line.raw, &peek) != nil || peek.StepIndex == nil {
 			continue
 		}
-		idx := *rec.StepIndex
-		if wantSteps[idx] {
-			if _, exists := found[idx]; !exists {
-				found[idx] = rec
+		idx := *peek.StepIndex
+		needFull := wantFullSteps[idx]
+		needTools := wantToolCallSteps[idx]
+		if !needFull && !needTools {
+			continue
+		}
+		if needFull {
+			if _, exists := foundFull[idx]; !exists {
+				var rec agyRecord
+				if json.Unmarshal(line.raw, &rec) == nil {
+					foundFull[idx] = rec
+					if needTools {
+						foundToolCalls[idx] = rec.ToolCalls
+					}
+				}
+			}
+			continue
+		}
+		// Only tool_calls needed: decode lightweight []agyToolCall without retaining Content/Thinking.
+		if _, exists := foundToolCalls[idx]; !exists {
+			var tcRec agyToolCallsOnlyRecord
+			if json.Unmarshal(line.raw, &tcRec) == nil {
+				foundToolCalls[idx] = tcRec.ToolCalls
 			}
 		}
 	}
@@ -1261,17 +1497,26 @@ func untruncateAntigravityPendingTurns(ctx context.Context, src SourceFile, maxL
 	for i := range pending {
 		p := &pending[i]
 		if len(p.PromptRec.TruncatedFields) > 0 && p.PromptRec.StepIndex != nil {
-			if full, ok := found[*p.PromptRec.StepIndex]; ok && strings.TrimSpace(full.Content) != "" {
+			if full, ok := foundFull[*p.PromptRec.StepIndex]; ok && strings.TrimSpace(full.Content) != "" {
 				p.PromptRec.Content = full.Content
 			}
 		}
 		if len(p.AnswerRec.TruncatedFields) > 0 && p.AnswerRec.StepIndex != nil {
-			if full, ok := found[*p.AnswerRec.StepIndex]; ok {
+			if full, ok := foundFull[*p.AnswerRec.StepIndex]; ok {
 				if strings.TrimSpace(full.Content) != "" {
 					p.AnswerRec.Content = full.Content
 				}
 				if len(full.ToolCalls) > 0 {
 					p.AnswerRec.ToolCalls = full.ToolCalls
+				}
+			}
+		}
+	}
+	for _, batch := range batches {
+		for _, step := range batch.steps {
+			if step.NeedsFullToolCalls && step.StepIndex != nil {
+				if fullCalls, ok := foundToolCalls[*step.StepIndex]; ok && len(fullCalls) > 0 {
+					step.ToolCalls = fullCalls
 				}
 			}
 		}
