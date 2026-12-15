@@ -118,10 +118,11 @@ func mergeTurnReadDeltas(deltas ...domain.ReadPathDelta) domain.ReadPathDelta {
 }
 
 type turnReadSession struct {
-	seen        time.Time
-	defaultSlot turnReadSlot
-	turnSlots   map[string]*turnReadSlot
-	turnOrder   []string
+	seen            time.Time
+	parentSessionID string
+	defaultSlot     turnReadSlot
+	turnSlots       map[string]*turnReadSlot
+	turnOrder       []string
 }
 
 func (s *turnReadSession) slotFor(turnID string) *turnReadSlot {
@@ -243,6 +244,21 @@ func (t *turnReadTracker) recordError(agentID, sessionID, datasetID, turnID stri
 	sess.slotFor(turnID).seenError = true
 }
 
+func (t *turnReadTracker) recordParentSession(agentID, sessionID, datasetID, parentSessionID string) {
+	parentSessionID = strings.TrimSpace(parentSessionID)
+	if parentSessionID == "" || parentSessionID == strings.TrimSpace(sessionID) {
+		return
+	}
+	k := makeTurnReadKey(agentID, sessionID, datasetID)
+	if !k.valid() {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	sess := t.getOrCreateLocked(k)
+	sess.parentSessionID = parentSessionID
+}
+
 func (t *turnReadTracker) recordSubagentReads(agentID, parentSessionID, datasetID string, paths []string) {
 	if len(paths) == 0 {
 		return
@@ -324,20 +340,49 @@ func (t *turnReadTracker) discardTurn(agentID, sessionID, datasetID, turnID stri
 	_ = t.consumeTurn(agentID, sessionID, datasetID, turnID)
 }
 
-// consumeSession atomically drains and removes all remaining buffered reads for
-// the session on /session-end.
-func (t *turnReadTracker) consumeSession(agentID, sessionID, datasetID string) domain.ReadPathDelta {
+// discardTurnSlotOnly drops only the named turn_id sub-slot without touching
+// the active defaultSlot (used when a stale/mismatched turn_id is skipped).
+func (t *turnReadTracker) discardTurnSlotOnly(agentID, sessionID, datasetID, turnID string) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
 	k := makeTurnReadKey(agentID, sessionID, datasetID)
 	if !k.valid() {
-		return domain.ReadPathDelta{}
+		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.pruneLocked(t.clock())
 	sess, ok := t.sessions[k]
 	if !ok {
-		return domain.ReadPathDelta{}
+		return
 	}
+	delete(sess.turnSlots, turnID)
+	if i := slices.Index(sess.turnOrder, turnID); i >= 0 {
+		sess.turnOrder = slices.Delete(sess.turnOrder, i, i+1)
+	}
+	if sess.empty() && sess.parentSessionID == "" {
+		t.deleteKeyLocked(k)
+	}
+}
+
+// consumeSession atomically drains and removes all remaining buffered reads for
+// the session on /session-end, returning both the merged delta and any cached
+// parent_session_id observed during tool traces.
+func (t *turnReadTracker) consumeSession(agentID, sessionID, datasetID string) (domain.ReadPathDelta, string) {
+	k := makeTurnReadKey(agentID, sessionID, datasetID)
+	if !k.valid() {
+		return domain.ReadPathDelta{}, ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.pruneLocked(t.clock())
+	sess, ok := t.sessions[k]
+	if !ok {
+		return domain.ReadPathDelta{}, ""
+	}
+	parentSID := sess.parentSessionID
 	var deltas []domain.ReadPathDelta
 	if d := sess.defaultSlot.toDelta(); !d.Empty() {
 		deltas = append(deltas, d)
@@ -350,7 +395,7 @@ func (t *turnReadTracker) consumeSession(agentID, sessionID, datasetID string) d
 		}
 	}
 	t.deleteKeyLocked(k)
-	return mergeTurnReadDeltas(deltas...)
+	return mergeTurnReadDeltas(deltas...), parentSID
 }
 
 func (t *turnReadTracker) clearSession(agentID, sessionID, datasetID string) {
@@ -361,4 +406,37 @@ func (t *turnReadTracker) clearSession(agentID, sessionID, datasetID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.deleteKeyLocked(k)
+}
+
+func (t *turnReadTracker) clearDataset(datasetID string) {
+	datasetID = strings.TrimSpace(datasetID)
+	if datasetID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.order = slices.DeleteFunc(t.order, func(k turnReadKey) bool {
+		if k.datasetID == datasetID {
+			delete(t.sessions, k)
+			return true
+		}
+		return false
+	})
+}
+
+func (t *turnReadTracker) clearAgentDataset(agentID, datasetID string) {
+	agentID = strings.TrimSpace(agentID)
+	datasetID = strings.TrimSpace(datasetID)
+	if agentID == "" || datasetID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.order = slices.DeleteFunc(t.order, func(k turnReadKey) bool {
+		if k.agentID == agentID && k.datasetID == datasetID {
+			delete(t.sessions, k)
+			return true
+		}
+		return false
+	})
 }

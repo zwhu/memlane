@@ -186,20 +186,29 @@ func (s *Server) rawRecords(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if readPath != "" {
 				readPathLower := strings.ToLower(readPath)
-				source += ` AND EXISTS (
-					SELECT 1 FROM messages m
+				dsFilter := ""
+				if dataset != "" {
+					dsFilter = "m.dataset_id=? AND "
+					args = append(args, dataset)
+				}
+				source += ` AND (x.dataset_id, x.session_id, x.agent_id, x.user_id) IN (
+					SELECT m.dataset_id,
+						coalesce(nullif(s2.root_session_id,''), m.session_id),
+						m.agent_id,
+						m.user_id
+					FROM messages m
 					LEFT JOIN sessions s2
 					  ON s2.dataset_id=m.dataset_id AND s2.session_id=m.session_id
 					 AND s2.agent_id=m.agent_id AND s2.user_id=m.user_id AND s2.status<>'deleted'
-					WHERE m.dataset_id=x.dataset_id AND m.archive_state='available'
-					  AND (m.session_id=x.session_id OR coalesce(s2.root_session_id,'')=x.session_id)
+					WHERE ` + dsFilter + `m.archive_state='available'
+					  AND (json_array_length(m.meta_json,'$.read_paths')>0
+					    OR json_array_length(m.meta_json,'$.subagent_read_paths')>0)
 					  AND (
 					    EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.read_paths'),'[]')) je WHERE lower(je.value)=?)
-					    OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.post_error_read_paths'),'[]')) je WHERE lower(je.value)=?)
 					    OR EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]')) je WHERE lower(je.value)=?)
 					  )
 				)`
-				args = append(args, readPathLower, readPathLower, readPathLower)
+				args = append(args, readPathLower, readPathLower)
 			}
 		}
 		opts, err := newPageOptions(q, cursorBinding{Endpoint: r.URL.Path, Dataset: tupleDigest(cursorDatasets...), Sort: "date",

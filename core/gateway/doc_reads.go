@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/domain"
+	"github.com/zwhu/memlane/core/hooks"
 )
 
 const (
@@ -53,6 +55,7 @@ type docReadsCacheEntry struct {
 }
 
 type docReadsFlight struct {
+	gen  uint64
 	done chan struct{}
 	resp docReadsResponse
 	err  error
@@ -91,6 +94,7 @@ func (m *docReadsManager) bump(datasetID string) {
 	}
 	m.gens[datasetID]++
 	delete(m.cache, datasetID)
+	delete(m.inflight, datasetID)
 	delete(m.aliases, datasetID)
 }
 
@@ -133,8 +137,8 @@ func (m *docReadsManager) get(ctx context.Context, datasetID string, compute fun
 		return resp, nil
 	}
 	flight := m.inflight[datasetID]
-	if flight == nil {
-		flight = &docReadsFlight{done: make(chan struct{})}
+	if flight == nil || flight.gen != curGen {
+		flight = &docReadsFlight{gen: curGen, done: make(chan struct{})}
 		if m.inflight == nil {
 			m.inflight = make(map[string]*docReadsFlight)
 		}
@@ -143,22 +147,31 @@ func (m *docReadsManager) get(ctx context.Context, datasetID string, compute fun
 		flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), docReadsFlightTimeout)
 		go func() {
 			defer cancel()
-			resp, err := compute(flightCtx)
-			m.mu.Lock()
-			flight.resp, flight.err = resp, err
-			if err == nil && m.gens[datasetID] == startGen {
-				if m.cache == nil {
-					m.cache = make(map[string]docReadsCacheEntry)
+			var resp docReadsResponse
+			var err error
+			defer func() {
+				if r := recover(); r != nil {
+					err = fmt.Errorf("doc-reads compute panic: %v", r)
 				}
-				m.cache[datasetID] = docReadsCacheEntry{
-					gen:       startGen,
-					expiresAt: m.clock().Add(docReadsDiskTTL),
-					resp:      resp,
+				m.mu.Lock()
+				flight.resp, flight.err = resp, err
+				if err == nil && m.gens[datasetID] == startGen {
+					if m.cache == nil {
+						m.cache = make(map[string]docReadsCacheEntry)
+					}
+					m.cache[datasetID] = docReadsCacheEntry{
+						gen:       startGen,
+						expiresAt: m.clock().Add(docReadsDiskTTL),
+						resp:      resp,
+					}
 				}
-			}
-			delete(m.inflight, datasetID)
-			close(flight.done)
-			m.mu.Unlock()
+				if m.inflight[datasetID] == flight {
+					delete(m.inflight, datasetID)
+				}
+				close(flight.done)
+				m.mu.Unlock()
+			}()
+			resp, err = compute(flightCtx)
 		}()
 	}
 	m.mu.Unlock()
@@ -184,7 +197,7 @@ func (s *Server) cachedProjectAliases(p domain.Project) []string {
 
 func (s *Server) projectDocReads(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	p, err := s.store.GetProject(ctx, r.PathValue("id"))
+	p, err := s.archiveProject(ctx, r.PathValue("id"), "")
 	if writeDomainError(w, err) {
 		return
 	}
@@ -199,7 +212,7 @@ func (s *Server) projectDocReads(w http.ResponseWriter, r *http.Request) {
 
 func isProjectDocPath(rel string) bool {
 	rel = strings.TrimPrefix(strings.TrimSpace(filepath.ToSlash(rel)), "./")
-	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") {
+	if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") || hooks.IsSensitiveCapturePath(rel) {
 		return false
 	}
 	lower := strings.ToLower(rel)
@@ -379,7 +392,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 	}
 
 	err := snapshot(ctx, s.store, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, `SELECT m.session_id, m.kind, m.event_at,
+		rows, err := tx.QueryContext(ctx, `SELECT m.session_id, m.agent_id, m.user_id, m.kind, m.event_at,
 			coalesce(json_extract(m.meta_json,'$.read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.post_error_read_paths'),'[]'),
 			coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]'),
@@ -406,11 +419,13 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 		defer rows.Close()
 
 		for rows.Next() {
-			var sessionID, kind, eventAt, readJSON, postErrJSON, subJSON, rootSessionID string
+			var sessionID, agentID, userID, kind, eventAt, readJSON, postErrJSON, subJSON, rootSessionID string
 			var isTopLevel, isLaterTurn int
-			if err := rows.Scan(&sessionID, &kind, &eventAt, &readJSON, &postErrJSON, &subJSON, &rootSessionID, &isTopLevel, &isLaterTurn); err != nil {
+			if err := rows.Scan(&sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &postErrJSON, &subJSON, &rootSessionID, &isTopLevel, &isLaterTurn); err != nil {
 				return err
 			}
+			rootKey := rootSessionID + "\x00" + agentID + "\x00" + userID
+			sessKey := sessionID + "\x00" + agentID + "\x00" + userID
 			var readPaths, postErrPaths, subPaths []string
 			_ = json.Unmarshal([]byte(readJSON), &readPaths)
 			_ = json.Unmarshal([]byte(postErrJSON), &postErrPaths)
@@ -434,11 +449,11 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 					continue
 				}
 				seenTurnPath[agg.path] = struct{}{}
-				agg.rootSessions[rootSessionID] = struct{}{}
+				agg.rootSessions[rootKey] = struct{}{}
 				if isTopLevel != 0 {
-					agg.topLevelSessions[sessionID] = struct{}{}
+					agg.topLevelSessions[sessKey] = struct{}{}
 				} else {
-					agg.subagentSessions[sessionID] = struct{}{}
+					agg.subagentSessions[sessKey] = struct{}{}
 				}
 				if kind == "capture_qa" {
 					_, isPostErr := postErrSet[strings.ToLower(agg.path)]
@@ -458,8 +473,8 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project) (
 				if agg == nil {
 					continue
 				}
-				agg.rootSessions[rootSessionID] = struct{}{}
-				agg.subagentSessions["sub:"+sessionID] = struct{}{}
+				agg.rootSessions[rootKey] = struct{}{}
+				agg.subagentSessions["sub:"+sessKey] = struct{}{}
 				if eventAt > agg.lastReadAt {
 					agg.lastReadAt = eventAt
 				}

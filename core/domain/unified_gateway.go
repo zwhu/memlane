@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -418,9 +419,21 @@ func (s *UnifiedStore) EnqueueGatewayCaptureWithSchedule(ctx context.Context, m 
 			if m.Kind == "capture_qa" {
 				if delta := extractReadPathDeltaFromMeta(m.MetaJSON); !delta.Empty() {
 					var histRowID int64
-					if rowErr := tx.QueryRowContext(ctx, `SELECT row_id FROM messages
-						WHERE dataset_id=? AND task_id=? AND kind='capture_qa' AND archive_state='available' LIMIT 1`,
-						m.DatasetID, dedupTask).Scan(&histRowID); rowErr == nil {
+					if rawRowID, ok := strings.CutPrefix(dedupTask, historyDedupTaskPrefix); ok {
+						parsed, parseErr := strconv.ParseInt(strings.TrimSpace(rawRowID), 10, 64)
+						if parseErr != nil || parsed <= 0 {
+							return ErrConflict
+						}
+						histRowID = parsed
+					} else {
+						rowErr := tx.QueryRowContext(ctx, `SELECT row_id FROM messages
+							WHERE dataset_id=? AND task_id=? AND kind='capture_qa' AND archive_state='available' LIMIT 1`,
+							m.DatasetID, dedupTask).Scan(&histRowID)
+						if rowErr != nil && !errors.Is(rowErr, sql.ErrNoRows) {
+							return rowErr
+						}
+					}
+					if histRowID > 0 {
 						if _, mergeErr := mergeMessageReadPathsTx(ctx, tx, m.DatasetID, histRowID, "capture_qa", delta); mergeErr != nil {
 							return mergeErr
 						}
@@ -1227,7 +1240,7 @@ func mergeMessageReadPathsTx(ctx context.Context, tx *sql.Tx, datasetID string, 
 	}
 	var existingMeta string
 	err := tx.QueryRowContext(ctx, `SELECT meta_json FROM messages
-		WHERE row_id=? AND dataset_id=? AND archive_state='available'`, rowID, datasetID).Scan(&existingMeta)
+		WHERE row_id=? AND dataset_id=? AND kind=? AND archive_state='available'`, rowID, datasetID, kind).Scan(&existingMeta)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -1257,7 +1270,7 @@ func mergeMessageReadPathsTx(ctx context.Context, tx *sql.Tx, datasetID string, 
 //     (written to subagent_read_paths).
 //
 // Returns (true, nil) if any carrier row was updated.
-func (s *UnifiedStore) AppendTrailingReadPaths(ctx context.Context, datasetID, sessionID, agentID, userID string, delta ReadPathDelta) (bool, error) {
+func (s *UnifiedStore) AppendTrailingReadPaths(ctx context.Context, datasetID, sessionID, agentID, userID, parentSessionID string, delta ReadPathDelta) (bool, error) {
 	if datasetID == "" || sessionID == "" || agentID == "" || delta.Empty() {
 		return false, nil
 	}
@@ -1291,21 +1304,23 @@ func (s *UnifiedStore) AppendTrailingReadPaths(ctx context.Context, datasetID, s
 		}
 
 		// 3. 0-QA, 0-trace subagent: merge into parent session's latest capture_qa subagent_read_paths.
-		var parentSessionID string
-		err = tx.QueryRowContext(ctx, `SELECT parent_session_id FROM sessions
-			WHERE dataset_id=? AND session_id=? AND agent_id=? AND status<>'deleted' AND parent_session_id<>''
-			ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END LIMIT 1`,
-			datasetID, sessionID, agentID, userID).Scan(&parentSessionID)
-		if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(parentSessionID) == "" {
-			return nil
-		}
-		if err != nil {
-			return err
+		parentSID := strings.TrimSpace(parentSessionID)
+		if parentSID == "" {
+			err = tx.QueryRowContext(ctx, `SELECT parent_session_id FROM sessions
+				WHERE dataset_id=? AND session_id=? AND agent_id=? AND status<>'deleted' AND parent_session_id<>''
+				ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END LIMIT 1`,
+				datasetID, sessionID, agentID, userID).Scan(&parentSID)
+			if errors.Is(err, sql.ErrNoRows) || strings.TrimSpace(parentSID) == "" {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
 		}
 		err = tx.QueryRowContext(ctx, `SELECT row_id FROM messages
 			WHERE dataset_id=? AND session_id=? AND agent_id=? AND archive_state='available' AND kind='capture_qa'
 			ORDER BY CASE WHEN user_id=? THEN 0 ELSE 1 END, event_at DESC, row_id DESC LIMIT 1`,
-			datasetID, parentSessionID, agentID, userID).Scan(&rowID)
+			datasetID, parentSID, agentID, userID).Scan(&rowID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}

@@ -369,6 +369,8 @@ func (s *Server) changeProject(w http.ResponseWriter, r *http.Request, change fu
 	}
 	if !wasAutoCapture && p.AutoCapture {
 		s.reconcileHookErrorsForProject(ctx, p)
+	} else if wasAutoCapture && !p.AutoCapture {
+		s.turnReads.clearDataset(p.DatasetID)
 	}
 	s.markProjectWorkspacesLinked(ctx, p.ID, p.Aliases)
 	s.BumpDocReadsGen(p.DatasetID)
@@ -419,6 +421,8 @@ func (s *Server) toggleCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	if *enabled {
 		s.reconcileHookErrorsForProject(r.Context(), p)
+	} else {
+		s.turnReads.clearDataset(p.DatasetID)
 	}
 	s.respondProject(w, r, p, 200)
 }
@@ -457,6 +461,7 @@ func (s *Server) deleteProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if deletedDatasetID != "" {
+		s.turnReads.clearDataset(deletedDatasetID)
 		s.BumpDocReadsGen(deletedDatasetID)
 	}
 	s.clearHookErrorsForProject(id)
@@ -511,6 +516,7 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		if writeDomainError(w, s.store.DeleteACLOverride(ctx, "project", id, agentID)) {
 			return
 		}
+		s.turnReads.clearAgentDataset(agentID, p.DatasetID)
 		s.reconcileHookErrorForProjectAgent(ctx, id, agentID)
 		w.WriteHeader(204)
 		return
@@ -553,6 +559,9 @@ func (s *Server) projectACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if targetKind == "project" {
+		if (in.Access != nil && *in.Access != domain.AccessMaintain) || (in.Capture != nil && !*in.Capture) {
+			s.turnReads.clearAgentDataset(in.AgentID, p.DatasetID)
+		}
 		s.reconcileHookErrorForProjectAgent(ctx, id, in.AgentID)
 	}
 	if directory {

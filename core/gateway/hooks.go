@@ -9,6 +9,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -921,6 +922,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	automatic := !manualCapture(r, req.Mode)
 	acl, ok := s.authorizeHookCapture(w, r, p, agent, "ingest", !automatic)
 	if !ok {
+		s.turnReads.clearAgentDataset(agent.ID, p.DatasetID)
 		return
 	}
 	if req.Kind == "" {
@@ -958,7 +960,11 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		prompt, found := s.prompts.last(agent.ID, req.SessionID)
 		turn := firstNonEmptyString(req.TurnID, stringField(fields, "turn_id"))
 		if !found || !slices.Contains(prompt.DatasetIDs, p.DatasetID) || turn != "" && prompt.TurnID != "" && prompt.TurnID != turn {
-			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, turn)
+			if found && turn != "" && prompt.TurnID != "" && prompt.TurnID != turn {
+				s.turnReads.discardTurnSlotOnly(agent.ID, req.SessionID, p.DatasetID, turn)
+			} else {
+				s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, turn)
+			}
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": false, "status": "skipped_missing_question",
 				"project_id": p.ID, "dataset_id": p.DatasetID})
 			return
@@ -996,13 +1002,18 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 		// exactly the evidence that the memory was used.
 		s.observeAnchorAdoption(ctx, agent, p, adoptionSID, normalized, command)
 		if p.AutoCapture && acl.CanCapture {
+			if req.ParentSessionID != "" {
+				s.turnReads.recordParentSession(agent.ID, req.SessionID, p.DatasetID, req.ParentSessionID)
+			}
 			traceTurnID := firstNonEmptyString(req.TurnID, stringField(normalized, "turn_id"))
 			if adoptionTraceFailed(normalized) {
 				s.turnReads.recordError(agent.ID, req.SessionID, p.DatasetID, traceTurnID)
 			} else {
 				aliases := s.cachedProjectAliases(p)
 				defaultCWD := ""
-				if len(aliases) == 1 && tracepolicy.IsDirectReadTool(tracepolicy.ToolName(normalized)) {
+				if ws := strings.TrimSpace(req.Workspace); filepath.IsAbs(ws) {
+					defaultCWD = ws
+				} else if len(aliases) == 1 && tracepolicy.IsDirectReadTool(tracepolicy.ToolName(normalized)) {
 					defaultCWD = aliases[0]
 				}
 				if readPaths := tracepolicy.ExtractTraceDirectReadPaths(normalized, command, defaultCWD, func(rawPath, cwd string) (string, bool) {
@@ -1066,6 +1077,15 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 	req.EngineUserID = ""
 	var readDelta domain.ReadPathDelta
 	if req.Kind == engine.IngestKindCaptureQA {
+		if req.auxiliaryKind != "" {
+			known, err := s.store.KnownCaptureSource(ctx, p.DatasetID, req.SessionID)
+			if writeDomainError(w, err) {
+				return
+			}
+			if known || req.ParentSessionID != "" || req.SubagentRole != "" {
+				req.auxiliaryKind = ""
+			}
+		}
 		if req.auxiliaryKind != "" || !p.AutoCapture || !acl.CanCapture {
 			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
 		} else {
@@ -1280,6 +1300,7 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	manual := manualCapture(r, req.Mode)
 	acl, ok := s.authorizeHookCapture(w, r, p, agent, "session_end", manual)
 	if !ok {
+		s.turnReads.clearAgentDataset(agent.ID, p.DatasetID)
 		return
 	}
 	userID := firstNonEmptyString(agent.PrincipalID, agent.ID)
@@ -1301,12 +1322,16 @@ func (s *Server) sessionEnd(w http.ResponseWriter, r *http.Request, agent domain
 	s.prompts.clear(agent.ID, req.SessionID)
 	s.firstRecall.clear(agent.ID, req.SessionID, p.DatasetID)
 	s.adoption.clear(agent.ID, req.SessionID, p.DatasetID)
-	if trailing := s.turnReads.consumeSession(agent.ID, req.SessionID, p.DatasetID); !trailing.Empty() && p.AutoCapture && acl.CanCapture {
-		updated, appendErr := s.store.AppendTrailingReadPaths(ctx, p.DatasetID, req.SessionID, agent.ID, userID, trailing)
+	if trailing, cachedParentSID := s.turnReads.consumeSession(agent.ID, req.SessionID, p.DatasetID); !trailing.Empty() && p.AutoCapture && acl.CanCapture {
+		updated, appendErr := s.store.AppendTrailingReadPaths(ctx, p.DatasetID, req.SessionID, agent.ID, userID, cachedParentSID, trailing)
 		if appendErr == nil && updated {
 			s.BumpDocReadsGen(p.DatasetID)
 		} else if appendErr == nil && !updated && len(trailing.ReadPaths) > 0 {
-			if parentSID := s.store.LookupParentSessionID(ctx, p.DatasetID, req.SessionID, agent.ID); parentSID != "" && s.turnReads.hasActiveSession(agent.ID, parentSID, p.DatasetID) {
+			parentSID := cachedParentSID
+			if parentSID == "" {
+				parentSID = s.store.LookupParentSessionID(ctx, p.DatasetID, req.SessionID, agent.ID)
+			}
+			if parentSID != "" && s.turnReads.hasActiveSession(agent.ID, parentSID, p.DatasetID) {
 				s.turnReads.recordSubagentReads(agent.ID, parentSID, p.DatasetID, trailing.ReadPaths)
 			}
 		}
