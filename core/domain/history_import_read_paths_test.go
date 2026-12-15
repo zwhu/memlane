@@ -3,6 +3,7 @@ package domain
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -248,3 +249,93 @@ func TestHistoryImportReadPathsNewEnrichOnDedupTier1AndTrailing(t *testing.T) {
 		t.Fatalf("expected tombstone skip with 0 enriched turns, got %+v", resTomb)
 	}
 }
+
+func TestHistoryImportReadPathsTruncationIdempotencyNewSessionTrailingAndSensitiveGuard(t *testing.T) {
+	s := openTestUnified(t)
+	ctx := t.Context()
+
+	must(t, s.UpsertProject(ctx, Project{
+		ID:        "proj-rp2",
+		DatasetID: "ds-rp2",
+		Name:      "ReadPaths Guard Project",
+		Aliases:   []string{"/tmp/memlane-rp2"},
+	}, 0))
+
+	// Build 70 valid paths + 2 invalid/sensitive paths (must be filtered in domain defense-in-depth).
+	paths := make([]string, 0, 72)
+	paths = append(paths, ".env", "../escape.md")
+	for i := range 70 {
+		paths = append(paths, fmt.Sprintf("docs/f%02d.md", i))
+	}
+
+	// Brand-new session with >64 paths + trailing read paths -> EnrichedTurnCount MUST stay 0!
+	resNew, err := s.ImportHistoricalSessionBatch(ctx, HistorySessionBatchInput{
+		ProjectID: "proj-rp2",
+		DatasetID: "ds-rp2",
+		SessionID: "sess-rp2-new",
+		AgentKind: "codex",
+		Turns: []HistoryTurnInput{
+			{
+				MessageID:          "turn:big",
+				TurnIndex:          0,
+				Question:           "Read many files",
+				Answer:             "Read all.",
+				ReadPaths:          paths[:64],
+				ReadPathsTruncated: 6,
+			},
+		},
+		TrailingReadPaths: []string{"AGENTS.md"},
+	})
+	if err != nil {
+		t.Fatalf("new session import: %v", err)
+	}
+	if resNew.ImportedQACount != 1 || resNew.EnrichedTurnCount != 0 {
+		t.Fatalf("new session trailing merge must not inflate EnrichedTurnCount: got %+v", resNew)
+	}
+
+	// Re-run H2 with identical >64 paths -> must be 100% idempotent (EnrichedTurnCount == 0, truncated unchanged).
+	resAgain, err := s.ImportHistoricalSessionBatch(ctx, HistorySessionBatchInput{
+		ProjectID: "proj-rp2",
+		DatasetID: "ds-rp2",
+		SessionID: "sess-rp2-new",
+		AgentKind: "codex",
+		Turns: []HistoryTurnInput{
+			{
+				MessageID:          "turn:big",
+				TurnIndex:          0,
+				Question:           "Read many files",
+				Answer:             "Read all.",
+				ReadPaths:          paths[:64],
+				ReadPathsTruncated: 6,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("idempotent >64 retry: %v", err)
+	}
+	if resAgain.EnrichedTurnCount != 0 {
+		t.Fatalf("expected 0 enriched turns on idempotent >64 retry, got %d", resAgain.EnrichedTurnCount)
+	}
+
+	var metaRaw string
+	if err := s.Reader().QueryRowContext(ctx,
+		`SELECT meta_json FROM messages WHERE dataset_id='ds-rp2' AND session_id='sess-rp2-new' AND kind='capture_qa' LIMIT 1`).
+		Scan(&metaRaw); err != nil {
+		t.Fatalf("query meta_json: %v", err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal([]byte(metaRaw), &meta); err != nil {
+		t.Fatalf("unmarshal meta: %v", err)
+	}
+	gotPaths := extractMetaStringSlice(meta["read_paths"])
+	if len(gotPaths) != 63 { // 62 valid from paths[:64] (excluding .env, ../escape.md) + AGENTS.md trailing
+		t.Fatalf("got %d read_paths, want 63 (sensitive/escaping filtered)", len(gotPaths))
+	}
+	if slices.Contains(gotPaths, ".env") || slices.Contains(gotPaths, "../escape.md") {
+		t.Fatalf("sensitive/escaping path leaked into read_paths: %v", gotPaths)
+	}
+	if trunc := extractMetaInt(meta["read_paths_truncated"]); trunc != 6 {
+		t.Fatalf("read_paths_truncated = %d, want 6 (idempotent)", trunc)
+	}
+}
+

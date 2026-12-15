@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/zwhu/memlane/core/engine"
+	"github.com/zwhu/memlane/core/hooks"
 )
 
 const (
@@ -977,7 +978,7 @@ func HasNewReadPaths(existing, incoming []string) bool {
 	}
 	for _, p := range incoming {
 		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
+		if !ValidRepoRelativePath(trimmed) || hooks.IsSensitiveCapturePath(trimmed) {
 			continue
 		}
 		if _, exists := seen[trimmed]; !exists {
@@ -1065,7 +1066,7 @@ func mergeBoundedReadPathList(existing, incoming []string) (merged, newlyAdded [
 	}
 	for _, p := range incoming {
 		trimmed := strings.TrimSpace(p)
-		if trimmed == "" {
+		if !ValidRepoRelativePath(trimmed) || hooks.IsSensitiveCapturePath(trimmed) {
 			continue
 		}
 		if _, dup := seen[trimmed]; dup {
@@ -1146,14 +1147,7 @@ func MergeMessageReadPathsTx(
 	}
 	mergedPostErr, addedPostErr, _ := mergeBoundedReadPathList(existingPostErr, candidatePostErr)
 
-	totalTrunc := existingTrunc + readOverflow + subOverflow
-	if extraTruncated > 0 {
-		if len(existingRead) == 0 && len(existingSubagent) == 0 {
-			totalTrunc += extraTruncated
-		} else {
-			totalTrunc = max(totalTrunc, extraTruncated)
-		}
-	}
+	totalTrunc := max(existingTrunc, readOverflow+subOverflow+max(0, extraTruncated))
 	if len(addedRead) == 0 && len(addedSubagent) == 0 && len(addedPostErr) == 0 && totalTrunc == existingTrunc {
 		return nil, false, nil
 	}
@@ -1549,8 +1543,10 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 			return queryScalar[bool](ctx, tx, `SELECT EXISTS(SELECT 1 FROM messages WHERE capture_key=?)`, key)
 		}
 
+		existingRowIDs := make(map[int64]bool, len(existingMsgs))
 		tier1Rows := make([]HistoryTier1Row, 0, len(existingMsgs))
 		for _, m := range existingMsgs {
+			existingRowIDs[m.rowID] = true
 			tier1Rows = append(tier1Rows, HistoryTier1Row{
 				RowID:         m.rowID,
 				AgentID:       m.agentID,
@@ -1936,9 +1932,9 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 				if errors.Is(err, sql.ErrNoRows) && effectiveParent != "" {
 					err = tx.QueryRowContext(ctx,
 						`SELECT row_id FROM messages
-						 WHERE dataset_id=? AND session_id=? AND kind='capture_qa' AND archive_state='available'
+						 WHERE dataset_id=? AND session_id=? AND agent_id=? AND kind='capture_qa' AND archive_state='available'
 						 ORDER BY row_id DESC LIMIT 1`,
-						datasetID, effectiveParent).Scan(&targetRowID)
+						datasetID, effectiveParent, agentID).Scan(&targetRowID)
 					if err == nil && targetRowID > 0 {
 						isParentSubagent = true
 					}
@@ -1957,7 +1953,7 @@ func (s *UnifiedStore) ImportHistoricalSessionBatch(ctx context.Context, in Hist
 				if err != nil {
 					return err
 				}
-				if changed {
+				if changed && (isParentSubagent || existingRowIDs[targetRowID]) {
 					res.EnrichedTurnCount++
 				}
 			}

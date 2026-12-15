@@ -208,15 +208,19 @@ func backfillProjectTraceReadPaths(ctx context.Context, store *domain.Store, dat
 
 		switch r.kind {
 		case "capture_trace":
-			fields := unpackTraceBackfillFields(r.payloadJSON)
+			fields, host := unpackTraceBackfillFieldsAndHost(r.payloadJSON)
 			if len(fields) == 0 {
 				continue
 			}
-			if isStoredTraceFailed(fields) {
+			cmdInfo, uncertainExit := tracepolicy.NormalizeAdmission("", nil, fields, host)
+			failed, allowReadExtract := classifyBackfillTraceOutcome(fields, cmdInfo, uncertainExit)
+			if failed {
 				seenErrInTurn = true
 				continue
 			}
-			cmdInfo := hooks.ResolveTraceCommand(fields)
+			if !allowReadExtract {
+				continue
+			}
 			defaultCWD := ""
 			if pctx.singleRoot != "" && tracepolicy.IsDirectReadTool(tracepolicy.ToolName(fields)) {
 				defaultCWD = pctx.singleRoot
@@ -272,29 +276,81 @@ func backfillProjectTraceReadPaths(ctx context.Context, store *domain.Store, dat
 	return touched, nil
 }
 
-func unpackTraceBackfillFields(payloadJSON string) map[string]any {
+func unpackTraceBackfillFieldsAndHost(payloadJSON string) (map[string]any, string) {
 	if strings.TrimSpace(payloadJSON) == "" {
-		return nil
+		return nil, ""
 	}
 	var top map[string]any
 	if json.Unmarshal([]byte(payloadJSON), &top) != nil || top == nil {
-		return nil
+		return nil, ""
 	}
+	var host string
+	if sm, ok := top["source_meta"].(map[string]any); ok {
+		if ext, ok := sm["external_metadata"].(map[string]any); ok {
+			if ak, ok := ext["agent_kind"].(string); ok && strings.TrimSpace(ak) != "" {
+				host = strings.TrimSpace(ak)
+			}
+		}
+	}
+	var fields map[string]any
 	switch inner := top["content"].(type) {
 	case map[string]any:
-		return inner
+		fields = inner
 	case string:
 		var nested map[string]any
 		if json.Unmarshal([]byte(inner), &nested) == nil && nested != nil {
-			return nested
+			fields = nested
 		}
 	}
-	return top
+	if fields == nil {
+		fields = top
+	}
+	if host == "" {
+		if ak, ok := fields["agent_kind"].(string); ok && strings.TrimSpace(ak) != "" {
+			host = strings.TrimSpace(ak)
+		}
+	}
+	return fields, host
+}
+
+func classifyBackfillTraceOutcome(fields map[string]any, cmdInfo hooks.TraceCommand, uncertainExit bool) (failed, allowReadExtract bool) {
+	if isStoredTraceFailed(fields) {
+		return true, false
+	}
+	if uncertainExit || cmdInfo.Ambiguous {
+		return false, false
+	}
+	status := ""
+	if s, ok := fields["status"].(string); ok {
+		status = strings.ToLower(strings.TrimSpace(s))
+	}
+	switch status {
+	case "", "ok", "success", "succeeded", "completed":
+		return false, true
+	default:
+		// Explicitly exclude "unknown" and any unrecognized non-success status.
+		return false, false
+	}
 }
 
 func isStoredTraceFailed(fields map[string]any) bool {
 	if hooks.TraceControlFailed(fields) {
 		return true
+	}
+	for _, evKey := range []string{"event", "event_name", "hook_event_name"} {
+		if ev, ok := fields[evKey].(string); ok && strings.EqualFold(strings.TrimSpace(ev), hooks.PostToolUseFailure) {
+			return true
+		}
+	}
+	if hasNonZeroExitCodeMap(fields) {
+		return true
+	}
+	for _, retKey := range []string{"method_return_value", "result", "output", "tool_output"} {
+		if nested, ok := fields[retKey].(map[string]any); ok {
+			if hooks.TraceControlFailed(nested) || hasNonZeroExitCodeMap(nested) {
+				return true
+			}
+		}
 	}
 	if status, ok := fields["status"].(string); ok {
 		switch strings.ToLower(strings.TrimSpace(status)) {
@@ -304,6 +360,34 @@ func isStoredTraceFailed(fields map[string]any) bool {
 	}
 	if errMsg, ok := fields["error_message"].(string); ok && strings.TrimSpace(errMsg) != "" {
 		return true
+	}
+	return false
+}
+
+func hasNonZeroExitCodeMap(m map[string]any) bool {
+	for _, key := range []string{"exit_code", "exitCode"} {
+		switch v := m[key].(type) {
+		case float64:
+			if v != 0 {
+				return true
+			}
+		case int:
+			if v != 0 {
+				return true
+			}
+		case int32:
+			if v != 0 {
+				return true
+			}
+		case int64:
+			if v != 0 {
+				return true
+			}
+		case json.Number:
+			if n, err := v.Int64(); err == nil && n != 0 {
+				return true
+			}
+		}
 	}
 	return false
 }

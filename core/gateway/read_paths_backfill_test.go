@@ -59,8 +59,16 @@ func TestTraceReadPathsBackfillOnceRowIDOrderAndIdempotent(t *testing.T) {
 		if _, err := ins("t1", "capture_trace", `{"content":{"origin_function":"read_file","status":"ok","method_params":{"path":"AGENTS.md"}}}`, "2026-12-01T10:05:00Z"); err != nil {
 			return err
 		}
-		// Row 2: failed command -> sets seenErrInTurn for QA 1
-		if _, err := ins("t2", "capture_trace", `{"content":{"origin_function":"run_command","status":"error","error_message":"exit 1","method_params":{"command":"cat bad.md"}}}`, "2026-12-01T10:04:00Z"); err != nil {
+		// Row 2: PostToolUseFailure trace -> sets seenErrInTurn for QA 1, NOT extracted
+		if _, err := ins("t2", "capture_trace", `{"content":{"origin_function":"read_file","event":"PostToolUseFailure","status":"ok","method_params":{"path":"failed_hook.md"}}}`, "2026-12-01T10:04:00Z"); err != nil {
+			return err
+		}
+		// Row 2b: nested method_return_value non-zero exit_code -> failed, NOT extracted
+		if _, err := ins("t2b", "capture_trace", `{"content":{"origin_function":"bash","status":"ok","method_params":{"command":"cat bad_nested.md","cwd":"`+projDir+`"},"method_return_value":{"exit_code":2,"output":"No such file"}}}`, "2026-12-01T10:03:30Z"); err != nil {
+			return err
+		}
+		// Row 2c: status="unknown" shell trace -> skipped, NOT extracted
+		if _, err := ins("t2c", "capture_trace", `{"content":{"origin_function":"exec_command","status":"unknown","method_params":{"cmd":"cat unknown_status.md","cwd":"`+projDir+`"}}}`, "2026-12-01T10:03:20Z"); err != nil {
 			return err
 		}
 		// Row 3: successful shell cat CONTEXT.md after error -> post_error_read_paths for QA 1
@@ -149,13 +157,13 @@ func TestTraceReadPathsBackfillOnceRowIDOrderAndIdempotent(t *testing.T) {
 		t.Fatalf("qa2 read_paths = %v, want [docs/product/roadmap.md]", meta2.ReadPaths)
 	}
 
-	// Original capture_trace rows must still be untouched (4 rows).
+	// Original capture_trace rows must still be untouched (6 rows).
 	var traceCount int
 	if err := store.Reader().QueryRowContext(ctx, `SELECT count(*) FROM messages WHERE kind='capture_trace'`).Scan(&traceCount); err != nil {
 		t.Fatalf("count traces: %v", err)
 	}
-	if traceCount != 4 {
-		t.Fatalf("traceCount = %d, want 4", traceCount)
+	if traceCount != 6 {
+		t.Fatalf("traceCount = %d, want 6", traceCount)
 	}
 
 	// Second call must be an O(1) idempotent no-op via ops_records marker.
@@ -287,3 +295,115 @@ func TestHistoryImportsOnDemandEnrichReadPathsWatermarkUpgrade(t *testing.T) {
 			scanAfter.FilesUnchanged, scanAfter.LegacyWatermarksWithoutReadPaths)
 	}
 }
+
+func TestHistoryImportsIncrementalLegacyWatermarkPreservesVersionAndTraceFlag(t *testing.T) {
+	ctx := t.Context()
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "memlane-inc")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := domain.OpenStore(filepath.Join(home, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	if err := store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-inc",
+		DatasetID: "ds-inc",
+		Name:      "Inc Repo",
+		Aliases:   []string{projDir},
+	}, 0); err != nil {
+		t.Fatalf("UpsertProject: %v", err)
+	}
+
+	const sessID = "33333333-4444-4555-8666-777777777777"
+	rolloutPath := filepath.Join(home, ".codex", "sessions", "2026", "12", "15", "rollout-"+sessID+".jsonl")
+	turn0Lines := strings.Join([]string{
+		`{"type":"session_meta","timestamp":"2026-12-15T10:00:00Z","payload":{"id":"` + sessID + `","cwd":"` + projDir + `"}}`,
+		`{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"user_message","turn_id":"turn-inc-0","message":"First turn"}}`,
+		`{"timestamp":"2026-12-15T10:00:02Z","type":"response_item","payload":{"type":"function_call","call_id":"c0","name":"Read","arguments":"{\"file_path\":\"AGENTS.md\"}"}}`,
+		`{"timestamp":"2026-12-15T10:00:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c0","output":"ok"}}`,
+		`{"timestamp":"2026-12-15T10:00:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-inc-0","last_agent_message":"Done turn 0."}}`,
+	}, "\n") + "\n"
+	writeHistoryTestFile(t, rolloutPath, turn0Lines)
+
+	opts := HistoryImportOptions{
+		Store: store,
+		Discovery: agents.DiscoveryOptions{
+			Home:    home,
+			Environ: func(string) string { return "" },
+		},
+	}
+
+	// 1. Import Turn 0 with IncludeToolTraces=true, then simulate legacy ReadPathsVersion=0 without read_paths on Turn 0.
+	if _, err := ExecuteHistoryImport(ctx, opts, wire.HistoryImportRunRequest{
+		ProjectID:         "proj-inc",
+		IncludeToolTraces: true,
+	}); err != nil {
+		t.Fatalf("initial import: %v", err)
+	}
+	wms, err := store.LoadHistoryWatermarks(ctx, "ds-inc", agents.HostCodex)
+	if err != nil || len(wms) != 1 {
+		t.Fatalf("LoadHistoryWatermarks: len=%d err=%v", len(wms), err)
+	}
+	wm := wms[0]
+	wm.ReadPathsVersion = 0
+	if _, err := store.UpsertHistoryWatermark(ctx, wm); err != nil {
+		t.Fatalf("downgrade wm: %v", err)
+	}
+	if err := store.WriteTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE messages SET meta_json=json_remove(meta_json,'$.read_paths') WHERE dataset_id='ds-inc'`)
+		return err
+	}); err != nil {
+		t.Fatalf("clear turn0 read_paths: %v", err)
+	}
+
+	// 2. Append Turn 1 and run normal incremental import (EnrichReadPaths: false, IncludeToolTraces: true).
+	//    It resumes from curPtr != nil, so ReadPathsVersion MUST stay 0 (Turn 0 was NOT rescanned!).
+	turn1Lines := strings.Join([]string{
+		`{"timestamp":"2026-12-15T10:05:01Z","type":"event_msg","payload":{"type":"user_message","turn_id":"turn-inc-1","message":"Second turn"}}`,
+		`{"timestamp":"2026-12-15T10:05:02Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"Read","arguments":"{\"file_path\":\"CONTEXT.md\"}"}}`,
+		`{"timestamp":"2026-12-15T10:05:03Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}`,
+		`{"timestamp":"2026-12-15T10:05:04Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"turn-inc-1","last_agent_message":"Done turn 1."}}`,
+	}, "\n") + "\n"
+	writeHistoryTestFile(t, rolloutPath, turn0Lines+turn1Lines)
+
+	if _, err := ExecuteHistoryImport(ctx, opts, wire.HistoryImportRunRequest{
+		ProjectID:         "proj-inc",
+		IncludeToolTraces: true,
+	}); err != nil {
+		t.Fatalf("incremental import: %v", err)
+	}
+	wms, err = store.LoadHistoryWatermarks(ctx, "ds-inc", agents.HostCodex)
+	if err != nil || len(wms) != 1 {
+		t.Fatalf("reload wm after incremental: len=%d err=%v", len(wms), err)
+	}
+	if wms[0].ReadPathsVersion != 0 {
+		t.Fatalf("incremental tail resume must NOT prematurely upgrade ReadPathsVersion to %d", wms[0].ReadPathsVersion)
+	}
+
+	// 3. Now run on-demand EnrichReadPaths=true (with IncludeToolTraces: false):
+	//    Must rescan from byte 0, enrich Turn 0's AGENTS.md, upgrade ReadPathsVersion=1, AND preserve IncludeToolTraces=true!
+	enrichResp, err := ExecuteHistoryImport(ctx, opts, wire.HistoryImportRunRequest{
+		ProjectID:         "proj-inc",
+		IncludeToolTraces: false,
+		EnrichReadPaths:   true,
+	})
+	if err != nil {
+		t.Fatalf("enrich import: %v", err)
+	}
+	if enrichResp.Run.EnrichedTurnCount != 1 {
+		t.Fatalf("expected EnrichedTurnCount=1 for Turn 0, got %d", enrichResp.Run.EnrichedTurnCount)
+	}
+	wms, err = store.LoadHistoryWatermarks(ctx, "ds-inc", agents.HostCodex)
+	if err != nil || len(wms) != 1 {
+		t.Fatalf("reload wm after enrich: len=%d err=%v", len(wms), err)
+	}
+	if wms[0].ReadPathsVersion != domain.HistoryReadPathsVersion || !wms[0].IncludeToolTraces {
+		t.Fatalf("expected ReadPathsVersion=%d and IncludeToolTraces=true preserved, got %+v", domain.HistoryReadPathsVersion, wms[0])
+	}
+}
+
