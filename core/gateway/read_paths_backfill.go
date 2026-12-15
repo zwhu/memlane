@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -539,6 +538,40 @@ func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (t
 		return nil, err
 	}
 
+	// Build local source parent/child graph so multi-hop Swarm helper worktree
+	// UUIDs (<= 8 hops) belonging to the same dataset are all recognized by
+	// ProjectRelativeReadPathForSession without ever leaking across projects.
+	srcParentByID := make(map[string]string, len(sources))
+	srcChildrenByID := make(map[string][]string, len(sources))
+	for _, src := range sources {
+		sh := strings.TrimSpace(src.SessionIDHint)
+		ph := strings.TrimSpace(src.ParentSessionIDHint)
+		if sh != "" && ph != "" && sh != ph {
+			if _, exists := srcParentByID[sh]; !exists {
+				srcParentByID[sh] = ph
+			}
+			if !slices.Contains(srcChildrenByID[ph], sh) {
+				srcChildrenByID[ph] = append(srcChildrenByID[ph], sh)
+			}
+		}
+	}
+	// Also capture DB-level parent/child session links scoped by dataset.
+	dbChildrenByDataset := make(map[string]map[string][]string)
+	for _, refs := range sessionsByID {
+		for _, ref := range refs {
+			if ref.parentSessionID != "" && ref.parentSessionID != ref.sessionID {
+				byParent := dbChildrenByDataset[ref.datasetID]
+				if byParent == nil {
+					byParent = make(map[string][]string)
+					dbChildrenByDataset[ref.datasetID] = byParent
+				}
+				if !slices.Contains(byParent[ref.parentSessionID], ref.sessionID) {
+					byParent[ref.parentSessionID] = append(byParent[ref.parentSessionID], ref.sessionID)
+				}
+			}
+		}
+	}
+
 	touchedSet := make(map[string]string) // datasetID -> projectID
 	for _, src := range sources {
 		if err := ctx.Err(); err != nil {
@@ -589,12 +622,18 @@ func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (t
 			if len(canon) == 0 {
 				continue
 			}
-			sessionIDs := make([]string, 0, 4+len(dt.direct)+len(dt.parents))
+			sessionIDs := make([]string, 0, 8+len(dt.direct)+len(dt.parents))
+			seenSID := make(map[string]struct{}, 8)
 			appendSID := func(id string) {
 				id = strings.TrimSpace(id)
-				if id != "" && !slices.Contains(sessionIDs, id) {
-					sessionIDs = append(sessionIDs, id)
+				if id == "" {
+					return
 				}
+				if _, dup := seenSID[id]; dup {
+					return
+				}
+				seenSID[id] = struct{}{}
+				sessionIDs = append(sessionIDs, id)
 			}
 			appendSID(sidHint)
 			appendSID(parentHint)
@@ -607,6 +646,56 @@ func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (t
 				appendSID(ref.sessionID)
 				appendSID(ref.parentSessionID)
 				appendSID(ref.rootSessionID)
+			}
+			// Expand <= 8 hops along SessionIDHint <-> ParentSessionIDHint & same-dataset DB links.
+			const maxSessionGraphHops = 8
+			frontier := slices.Clone(sessionIDs)
+			dbChildren := dbChildrenByDataset[dt.datasetID]
+			for hop := 0; hop < maxSessionGraphHops && len(frontier) > 0; hop++ {
+				var next []string
+				enqueue := func(id string) {
+					id = strings.TrimSpace(id)
+					if id == "" {
+						return
+					}
+					if _, dup := seenSID[id]; dup {
+						return
+					}
+					// If this ID exists in DB, ensure it belongs to dt.datasetID.
+					if refs := sessionsByID[id]; len(refs) > 0 {
+						belongs := false
+						for _, r := range refs {
+							if r.datasetID == dt.datasetID {
+								belongs = true
+								break
+							}
+						}
+						if !belongs {
+							return
+						}
+					}
+					seenSID[id] = struct{}{}
+					sessionIDs = append(sessionIDs, id)
+					next = append(next, id)
+				}
+				for _, cur := range frontier {
+					if p, ok := srcParentByID[cur]; ok {
+						enqueue(p)
+					}
+					for _, c := range srcChildrenByID[cur] {
+						enqueue(c)
+					}
+					for _, c := range dbChildren[cur] {
+						enqueue(c)
+					}
+					for _, r := range sessionsByID[cur] {
+						if r.datasetID == dt.datasetID {
+							enqueue(r.parentSessionID)
+							enqueue(r.rootSessionID)
+						}
+					}
+				}
+				frontier = next
 			}
 
 			pctx := buildSessionReadPathContext(canon, sessionIDs...)
@@ -629,22 +718,29 @@ func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (t
 			}
 
 			datasetChanged := false
+			subEventAt := cmp.Or(parsed.meta.LastEventAt, parsed.meta.StartedAt, src.StartedAtHint)
 
 			// Case A: Direct session matches -> enrich existing available capture_qa rows.
+			anyDirectHasQARows := false
 			for _, ref := range dt.direct {
-				changed, mergeErr := backfillDirectSessionLocalTranscript(ctx, s.store, dt.datasetID, ref.sessionID, ref.agentID, ref.userID, parsed)
+				changed, hasQARows, mergeErr := backfillDirectSessionLocalTranscript(ctx, s.store, dt.datasetID, ref.sessionID, ref.agentID, ref.userID, parsed)
 				if mergeErr != nil {
 					return touchedDatasets, mergeErr
+				}
+				if hasQARows {
+					anyDirectHasQARows = true
 				}
 				if changed {
 					datasetChanged = true
 				}
 			}
 
-			// Case B: 0-QA subagent (or subagent whose own session has no capture_qa rows)
-			// -> merge read paths into parent session's latest available capture_qa subagent_read_paths.
-			if len(parsed.turns) == 0 && len(parsed.trailingReadPaths) > 0 {
-				parentRefs := dt.parents
+			// Case B: Subagent with no available capture_qa rows in DB (including 0-QA
+			// subagents or active trace-only subagents whose disk transcript has turns)
+			// -> bubble all read paths into the same-dataset parent session's time-aligned
+			// capture_qa.meta_json.subagent_read_paths.
+			if !anyDirectHasQARows {
+				parentRefs := slices.Clone(dt.parents)
 				if len(parentRefs) == 0 {
 					for _, ref := range dt.direct {
 						if ref.parentSessionID != "" {
@@ -656,20 +752,10 @@ func (s *Server) runLocalTranscriptReadPathsBackfillOnce(ctx context.Context) (t
 						}
 					}
 				}
-				for _, pref := range parentRefs {
-					changed, mergeErr := backfillSubagentToParentQA(ctx, s.store, dt.datasetID, pref.sessionID, pref.agentID, pref.userID, parsed.trailingReadPaths)
-					if mergeErr != nil {
-						return touchedDatasets, mergeErr
-					}
-					if changed {
-						datasetChanged = true
-					}
-				}
-			} else if len(dt.direct) == 0 && len(dt.parents) > 0 {
 				subPaths := collectAllParsedReadPaths(parsed)
-				if len(subPaths) > 0 {
-					for _, pref := range dt.parents {
-						changed, mergeErr := backfillSubagentToParentQA(ctx, s.store, dt.datasetID, pref.sessionID, pref.agentID, pref.userID, subPaths)
+				if len(subPaths) > 0 && len(parentRefs) > 0 {
+					for _, pref := range parentRefs {
+						changed, mergeErr := backfillSubagentToParentQA(ctx, s.store, dt.datasetID, pref.sessionID, pref.agentID, pref.userID, subEventAt, subPaths)
 						if mergeErr != nil {
 							return touchedDatasets, mergeErr
 						}
@@ -739,7 +825,7 @@ func collectAllParsedReadPaths(parsed parsedHistoryCandidate) []string {
 	return out
 }
 
-func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Store, datasetID, sessionID, agentID, userID string, parsed parsedHistoryCandidate) (bool, error) {
+func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Store, datasetID, sessionID, agentID, userID string, parsed parsedHistoryCandidate) (changed bool, hasQARows bool, err error) {
 	rows, err := store.Reader().QueryContext(ctx,
 		`SELECT row_id, agent_id, kind, archive_state,
 		        coalesce(capture_key,''),
@@ -753,7 +839,7 @@ func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Sto
 		 ORDER BY event_at ASC, row_id ASC`,
 		datasetID, sessionID, agentID, userID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	var tier1Rows []domain.HistoryTier1Row
 	qaHashToRowIDs := make(map[string][]int64)
@@ -767,7 +853,7 @@ func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Sto
 		)
 		if scanErr := rows.Scan(&rowID, &rowAgentID, &kind, &archiveState, &captureKey, &nativeIdem, &msgID, &readPathsJSON, &payloadJSON); scanErr != nil {
 			_ = rows.Close()
-			return false, scanErr
+			return false, false, scanErr
 		}
 		latestQARowID = rowID
 		tier1Rows = append(tier1Rows, domain.HistoryTier1Row{
@@ -801,20 +887,21 @@ func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Sto
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return false, err
+		return false, false, err
 	}
 	_ = rows.Close()
 
 	if len(tier1Rows) == 0 {
-		return false, nil
+		return false, false, nil
 	}
+	hasQARows = true
 
 	matcher := domain.NewHistoryTier1Matcher(datasetID, sessionID, agentID, tier1Rows)
 	type pendingMerge struct {
-		rowID      int64
-		readPaths  []string
-		postErr    []string
-		truncated  int
+		rowID     int64
+		readPaths []string
+		postErr   []string
+		truncated int
 	}
 	var merges []pendingMerge
 	mergeIdx := make(map[int64]int)
@@ -846,12 +933,12 @@ func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Sto
 		})
 	}
 
-	for _, turn := range parsed.turns {
+	for idx, turn := range parsed.turns {
 		if len(turn.ReadPaths) == 0 && len(turn.PostErrorReadPaths) == 0 && turn.ReadPathsTruncated == 0 {
 			continue
 		}
-		turnIdent := cmp.Or(strings.TrimSpace(turn.TurnID), strings.TrimSpace(turn.MessageID), fmt.Sprintf("turn-%d", turn.TurnIndex))
-		rowID, _, unique := matcher.MatchUniqueQA(turnIdent, turn.MessageID)
+		turnIdent, rawMsgID, _, _ := domain.HistoryTurnIdentity(turn, idx)
+		rowID, _, unique := matcher.MatchUniqueQA(turnIdent, rawMsgID)
 		if !unique || rowID <= 0 {
 			hRaw, hUnwrapped := qaPreviewHashes(turn.Question, turn.Answer)
 			if ids := qaHashToRowIDs[hRaw]; len(ids) == 1 {
@@ -870,37 +957,62 @@ func backfillDirectSessionLocalTranscript(ctx context.Context, store *domain.Sto
 		addMerge(latestQARowID, parsed.trailingReadPaths, parsed.trailingPostErrorReadPaths, parsed.trailingReadPathsTruncated)
 	}
 	if len(merges) == 0 {
-		return false, nil
+		return false, true, nil
 	}
 
 	anyChanged := false
 	err = store.WriteTx(ctx, func(tx *sql.Tx) error {
 		for _, m := range merges {
-			_, changed, mergeErr := domain.MergeMessageReadPathsTx(ctx, tx, datasetID, m.rowID, m.readPaths, m.postErr, m.truncated, nil)
+			_, rowChanged, mergeErr := domain.MergeMessageReadPathsTx(ctx, tx, datasetID, m.rowID, m.readPaths, m.postErr, m.truncated, nil)
 			if mergeErr != nil {
 				return mergeErr
 			}
-			if changed {
+			if rowChanged {
 				anyChanged = true
 			}
 		}
 		return nil
 	})
-	return anyChanged, err
+	return anyChanged, true, err
 }
 
-func backfillSubagentToParentQA(ctx context.Context, store *domain.Store, datasetID, parentSessionID, parentAgentID, parentUserID string, subPaths []string) (bool, error) {
+func backfillSubagentToParentQA(ctx context.Context, store *domain.Store, datasetID, parentSessionID, parentAgentID, parentUserID, subEventAt string, subPaths []string) (bool, error) {
 	if len(subPaths) == 0 {
 		return false, nil
 	}
+	subEventAt = strings.TrimSpace(subEventAt)
 	var parentQARowID int64
-	err := store.Reader().QueryRowContext(ctx,
-		`SELECT row_id FROM messages
-		 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
-		   AND archive_state='available' AND kind='capture_qa'
-		 ORDER BY event_at DESC, row_id DESC
-		 LIMIT 1`,
-		datasetID, parentSessionID, parentAgentID, parentUserID).Scan(&parentQARowID)
+	var err error
+	if subEventAt != "" {
+		// Prefer earliest parent capture_qa at or after subEventAt (same-turn alignment).
+		err = store.Reader().QueryRowContext(ctx,
+			`SELECT row_id FROM messages
+			 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+			   AND archive_state='available' AND kind='capture_qa'
+			   AND event_at>=?
+			 ORDER BY event_at ASC, row_id ASC
+			 LIMIT 1`,
+			datasetID, parentSessionID, parentAgentID, parentUserID, subEventAt).Scan(&parentQARowID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Fallback to latest parent capture_qa at or before subEventAt.
+			err = store.Reader().QueryRowContext(ctx,
+				`SELECT row_id FROM messages
+				 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+				   AND archive_state='available' AND kind='capture_qa'
+				   AND event_at<=?
+				 ORDER BY event_at DESC, row_id DESC
+				 LIMIT 1`,
+				datasetID, parentSessionID, parentAgentID, parentUserID, subEventAt).Scan(&parentQARowID)
+		}
+	} else {
+		err = store.Reader().QueryRowContext(ctx,
+			`SELECT row_id FROM messages
+			 WHERE dataset_id=? AND session_id=? AND agent_id=? AND user_id=?
+			   AND archive_state='available' AND kind='capture_qa'
+			 ORDER BY event_at DESC, row_id DESC
+			 LIMIT 1`,
+			datasetID, parentSessionID, parentAgentID, parentUserID).Scan(&parentQARowID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

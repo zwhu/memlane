@@ -563,4 +563,124 @@ func jsonString(s string) string {
 	return string(b)
 }
 
+func TestLocalTranscriptBackfillTraceOnlySubagentAndCrossDayParentAlignment(t *testing.T) {
+	ctx := t.Context()
+	homeDir := t.TempDir()
+	projDir := filepath.Join(homeDir, "work", "repo")
+	must(t, os.MkdirAll(filepath.Join(projDir, "docs"), 0o755))
+	must(t, os.WriteFile(filepath.Join(projDir, "docs", "sub_doc.md"), []byte("# sub doc\n"), 0o644))
+
+	// Local Claude subagent transcript on Day 1 (2026-12-10T09:00:05Z) with 2 QA turns reading docs/sub_doc.md.
+	claudeSubDir := filepath.Join(homeDir, ".claude", "projects", "-tmp-repo", "parent-sess-1", "subagents")
+	must(t, os.MkdirAll(claudeSubDir, 0o755))
+	subJSONL := strings.Join([]string{
+		`{"type":"user","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"su-1","timestamp":"2026-12-10T09:00:00Z","message":{"role":"user","content":"Turn 1"}}`,
+		`{"type":"assistant","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"sa-1","timestamp":"2026-12-10T09:00:02Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"sc-1","name":"Read","input":{"file_path":` + jsonString(filepath.Join(projDir, "docs", "sub_doc.md")) + `}}]}}`,
+		`{"type":"user","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"su-1-r","timestamp":"2026-12-10T09:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"sc-1","content":"# sub doc"}]}}`,
+		`{"type":"assistant","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"sa-2","timestamp":"2026-12-10T09:00:04Z","message":{"role":"assistant","content":[{"type":"text","text":"Answer 1"}]}}`,
+		`{"type":"user","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"su-2","timestamp":"2026-12-10T09:00:05Z","message":{"role":"user","content":"Turn 2"}}`,
+		`{"type":"assistant","sessionId":"sub-trace-only","parentUuid":"parent-sess-1","isSidechain":true,"cwd":` + jsonString(projDir) + `,"uuid":"sa-3","timestamp":"2026-12-10T09:00:06Z","message":{"role":"assistant","content":[{"type":"text","text":"Answer 2"}]}}`,
+	}, "\n") + "\n"
+	must(t, os.WriteFile(filepath.Join(claudeSubDir, "agent-sub-trace-only.jsonl"), []byte(subJSONL), 0o644))
+
+	store, err := domain.OpenStore(filepath.Join(homeDir, "memlane.sqlite3"))
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	defer store.Close()
+
+	must(t, store.UpsertProject(ctx, domain.Project{
+		ID:        "proj-sub",
+		DatasetID: "ds-sub",
+		Name:      "Sub Repo",
+		Aliases:   []string{projDir},
+	}, 0))
+
+	// Seed parent session with 2 capture_qa rows across 2 days (Day 1 and Day 2),
+	// plus an active subagent session in DB with qa_count=0, trace_count=1!
+	var day1ParentQA, day2ParentQA int64
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO messages(
+				task_id,entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(NULL,'e-p1','ck-p1','ck-p1','ds-sub','proj-sub','parent-sess-1','claude-code','u-1',
+				'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"question":"Day 1 Q","answer":"Day 1 A"}}',
+				'{}','2026-12-10T09:01:00Z','2026-12-10T09:01:00Z')
+			RETURNING row_id`).Scan(&day1ParentQA); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx,
+			`INSERT INTO messages(
+				task_id,entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(NULL,'e-p2','ck-p2','ck-p2','ds-sub','proj-sub','parent-sess-1','claude-code','u-1',
+				'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"question":"Day 2 Q","answer":"Day 2 A"}}',
+				'{}','2026-12-11T15:00:00Z','2026-12-11T15:00:00Z')
+			RETURNING row_id`).Scan(&day2ParentQA); err != nil {
+			return err
+		}
+		if err := domain.RecomputeSessionSummaryTx(ctx, tx, "ds-sub", "parent-sess-1"); err != nil {
+			return err
+		}
+		// Active subagent session with qa_count=0, trace_count=1.
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO messages(
+				task_id,entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(NULL,'e-sub-tr','ck-sub-tr','ck-sub-tr','ds-sub','proj-sub','sub-trace-only','claude-code','u-1',
+				'capture_trace','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"origin_function":"Read","status":"ok"}}',
+				'{}','2026-12-10T09:00:02Z','2026-12-10T09:00:02Z')`); err != nil {
+			return err
+		}
+		if err := domain.RecomputeSessionSummaryTx(ctx, tx, "ds-sub", "sub-trace-only"); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET parent_session_id='parent-sess-1', root_session_id='parent-sess-1', is_top_level=0
+			 WHERE dataset_id='ds-sub' AND session_id='sub-trace-only'`)
+		return err
+	}))
+
+	srv, err := NewServer(Config{
+		Store:           store,
+		Engine:          newFakeEngine(),
+		ManagementToken: testManagement,
+		DiscoveryOptions: agents.DiscoveryOptions{
+			Home:    homeDir,
+			Environ: func(string) string { return "" },
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+
+	touched, err := srv.runLocalTranscriptReadPathsBackfillOnce(ctx)
+	if err != nil {
+		t.Fatalf("runLocalTranscriptReadPathsBackfillOnce: %v", err)
+	}
+	if !slices.Equal(touched, []string{"ds-sub"}) {
+		t.Fatalf("touched = %v, want [ds-sub]", touched)
+	}
+
+	var day1Sub, day2Sub string
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.subagent_read_paths'),'[]') FROM messages WHERE row_id=?`, day1ParentQA).Scan(&day1Sub))
+	must(t, store.Reader().QueryRowContext(ctx, `SELECT coalesce(json_extract(meta_json,'$.subagent_read_paths'),'[]') FROM messages WHERE row_id=?`, day2ParentQA).Scan(&day2Sub))
+	if !slices.Equal(domain.DecodeJSONStringSlice(day1Sub), []string{"docs/sub_doc.md"}) {
+		t.Fatalf("day1 parent subagent_read_paths = %s, want [docs/sub_doc.md]", day1Sub)
+	}
+	if len(domain.DecodeJSONStringSlice(day2Sub)) != 0 {
+		t.Fatalf("day2 parent subagent_read_paths = %s, want empty (must align to Day 1 turn)", day2Sub)
+	}
+}
+
 

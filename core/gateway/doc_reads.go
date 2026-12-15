@@ -115,12 +115,14 @@ type cachedAliasesEntry struct {
 }
 
 type projectDiskDocs struct {
-	canonicalMap     map[string]string
-	onDisk           map[string]bool
-	ignoredRoots     []string
-	ignoredRootBase  map[string]string // ignoredRoot -> absRepoRoot
-	scannedIgnored   map[string]bool
-	truncated        bool
+	canonicalMap    map[string]string
+	onDisk          map[string]bool
+	trackedSet      map[string]bool
+	ignoredRoots    []string
+	ignoredRootBase map[string]string // ignoredRoot -> absRepoRoot
+	scannedIgnored  map[string]bool
+	truncated       bool
+	timedOut        bool
 }
 
 type cachedProjectDocsEntry struct {
@@ -193,7 +195,7 @@ func (m *docReadsManager) projectDocs(ctx context.Context, datasetID string, ali
 	defer cancel()
 	docs := enumerateProjectDiskDocsForAliases(enumCtx, aliases)
 	m.mu.Lock()
-	if enumCtx.Err() == nil && m.gens[datasetID] == curGen {
+	if ctx.Err() == nil && enumCtx.Err() == nil && !docs.timedOut && m.gens[datasetID] == curGen {
 		if m.diskDocs == nil {
 			m.diskDocs = make(map[string]cachedProjectDocsEntry)
 		}
@@ -354,13 +356,13 @@ func (s *Server) projectDocReads(w http.ResponseWriter, r *http.Request) {
 	if writeDomainError(w, err) {
 		return
 	}
-	if r.URL.Query().Get("refresh") == "1" {
-		s.BumpDocReadsGen(p.DatasetID)
-	}
 	now := s.docReads.clock()
 	loc, tzKey, err := parseClientTimezone(r.URL.Query(), now)
 	if writeDomainError(w, err) {
 		return
+	}
+	if r.URL.Query().Get("refresh") == "1" {
+		s.BumpDocReadsGen(p.DatasetID)
 	}
 	todayLocal := now.In(loc)
 	todayDate := todayLocal.Format(time.DateOnly)
@@ -421,6 +423,29 @@ func isNestedGitDir(absDir string) bool {
 	return err == nil
 }
 
+func isInsideNestedGitRepo(rootPath, rel string, cache map[string]bool) bool {
+	dir := path.Dir(strings.Trim(filepath.ToSlash(rel), "/"))
+	for dir != "." && dir != "/" && dir != "" {
+		if nested, ok := cache[dir]; ok {
+			if nested {
+				return true
+			}
+		} else {
+			nested = isNestedGitDir(filepath.Join(rootPath, filepath.FromSlash(dir)))
+			cache[dir] = nested
+			if nested {
+				return true
+			}
+		}
+		next := path.Dir(dir)
+		if next == dir {
+			break
+		}
+		dir = next
+	}
+	return false
+}
+
 func isAgentRuleIgnoredEntry(entry string) bool {
 	entry = strings.Trim(strings.TrimSpace(filepath.ToSlash(entry)), "/")
 	if entry == "" {
@@ -460,12 +485,13 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 	out := projectDiskDocs{
 		canonicalMap:    make(map[string]string),
 		onDisk:          make(map[string]bool),
+		trackedSet:      make(map[string]bool),
 		ignoredRootBase: make(map[string]string),
 		scannedIgnored:  make(map[string]bool),
 	}
 	seenRoots := make(map[string]struct{}, len(aliases))
 	seenIgnored := make(map[string]struct{})
-	addDoc := func(p string) {
+	addDoc := func(p string, tracked bool) {
 		if !isProjectDocPath(p) {
 			return
 		}
@@ -474,6 +500,9 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 			out.canonicalMap[lower] = p
 		}
 		out.onDisk[p] = true
+		if tracked {
+			out.trackedSet[p] = true
+		}
 	}
 
 	for _, rawRoot := range aliases {
@@ -489,13 +518,23 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		if gitPaths, ok := gitListProjectDocs(ctx, rootPath); ok {
-			for _, p := range gitPaths {
-				addDoc(p)
+		if tracked, untracked, ok := gitListProjectDocs(ctx, rootPath); ok {
+			for _, p := range tracked {
+				addDoc(p, true)
+			}
+			for _, p := range untracked {
+				addDoc(p, false)
 			}
 			// Tier 3: discover git-ignored roots; always scan agent-rule roots immediately,
 			// defer non-agent ignored roots until read-triggered during computeProjectDocReads.
-			for _, igRoot := range gitListIgnoredRoots(ctx, rootPath) {
+			igRoots, igTrunc, igTimedOut := gitListIgnoredRoots(ctx, rootPath)
+			if igTrunc {
+				out.truncated = true
+			}
+			if igTimedOut {
+				out.timedOut = true
+			}
+			for _, igRoot := range igRoots {
 				lowerIG := strings.ToLower(igRoot)
 				if _, dup := seenIgnored[lowerIG]; !dup {
 					seenIgnored[lowerIG] = struct{}{}
@@ -504,12 +543,15 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 				}
 				if isAgentRuleIgnoredEntry(igRoot) && !out.scannedIgnored[igRoot] {
 					out.scannedIgnored[igRoot] = true
-					docs, trunc := scanIgnoredRootEntry(ctx, rootPath, igRoot)
+					docs, trunc, timedOut := scanIgnoredRootEntry(ctx, rootPath, igRoot)
 					if trunc {
 						out.truncated = true
 					}
+					if timedOut {
+						out.timedOut = true
+					}
 					for _, p := range docs {
-						addDoc(p)
+						addDoc(p, false)
 					}
 				}
 			}
@@ -518,6 +560,9 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 		walkCanon, walkDisk, walkTrunc := walkProjectDocsBounded(ctx, rootPath)
 		if walkTrunc {
 			out.truncated = true
+			if ctx.Err() != nil {
+				out.timedOut = true
+			}
 		}
 		for k, v := range walkCanon {
 			if _, exists := out.canonicalMap[k]; !exists {
@@ -532,31 +577,73 @@ func enumerateProjectDiskDocsForAliases(ctx context.Context, aliases []string) p
 	return out
 }
 
-func gitListIgnoredRoots(ctx context.Context, rootPath string) []string {
-	gitCtx, cancel := context.WithTimeout(ctx, docReadsGitTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git", "--no-replace-objects", "-C", rootPath,
-		"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+func runGitCommandNoEnv(ctx context.Context, rootPath string, stdin []byte, args ...string) ([]byte, error) {
+	fullArgs := append([]string{"--no-replace-objects", "-C", rootPath}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "GIT_") {
 			cmd.Env = append(cmd.Env, kv)
 		}
 	}
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var roots []string
-	seen := make(map[string]struct{})
+	return cmd.Output()
+}
+
+const docReadsIgnoreProbeFile = "__memlane_ignore_probe__.md"
+
+func gitListIgnoredRoots(ctx context.Context, rootPath string) (roots []string, truncated bool, timedOut bool) {
+	if ctx.Err() != nil {
+		return nil, true, true
+	}
+	gitCtx, cancel := context.WithTimeout(ctx, docReadsGitTimeout)
+	defer cancel()
+	out, err := runGitCommandNoEnv(gitCtx, rootPath, nil,
+		"ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
+	if err != nil {
+		if gitCtx.Err() != nil || ctx.Err() != nil {
+			return nil, true, true
+		}
+		return nil, false, false
+	}
+
+	nestedCache := make(map[string]bool)
+	var rawDirs []string
+	var rawFiles []string
+	seenRaw := make(map[string]struct{})
+	candidateDirs := make(map[string]struct{})
+	addCandidateAncestors := func(rel string, includeSelf bool) {
+		cur := rel
+		if !includeSelf {
+			cur = path.Dir(rel)
+		}
+		for cur != "." && cur != "/" && cur != "" {
+			if !hasHardExcludedDirSegment(cur) {
+				absDir := filepath.Join(rootPath, filepath.FromSlash(cur))
+				if !isNestedGitDir(absDir) && !isInsideNestedGitRepo(rootPath, cur, nestedCache) {
+					candidateDirs[cur] = struct{}{}
+				}
+			}
+			next := path.Dir(cur)
+			if next == cur {
+				break
+			}
+			cur = next
+		}
+	}
+
 	for _, raw := range bytes.Split(out, []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
-		entry := strings.TrimRight(filepath.ToSlash(string(raw)), "/")
+		rawStr := filepath.ToSlash(string(raw))
+		hasTrailingSlash := strings.HasSuffix(rawStr, "/")
+		entry := strings.TrimRight(rawStr, "/")
 		if entry == "" || strings.HasPrefix(entry, "/") || strings.Contains(entry, "..") || hasHardExcludedDirSegment(entry) {
 			continue
 		}
-		if _, dup := seen[entry]; dup {
+		if _, dup := seenRaw[entry]; dup {
 			continue
 		}
 		absEntry := filepath.Join(rootPath, filepath.FromSlash(entry))
@@ -564,39 +651,118 @@ func gitListIgnoredRoots(ctx context.Context, rootPath string) []string {
 		if statErr != nil || info.Mode()&fs.ModeSymlink != 0 {
 			continue
 		}
-		if info.IsDir() && isNestedGitDir(absEntry) {
+		isDir := hasTrailingSlash || info.IsDir()
+		if isDir && isNestedGitDir(absEntry) {
 			continue
 		}
-		seen[entry] = struct{}{}
-		roots = append(roots, entry)
+		if isInsideNestedGitRepo(rootPath, entry, nestedCache) {
+			continue
+		}
+		seenRaw[entry] = struct{}{}
+		if isDir {
+			rawDirs = append(rawDirs, entry)
+			addCandidateAncestors(entry, true)
+		} else {
+			rawFiles = append(rawFiles, entry)
+			addCandidateAncestors(entry, false)
+		}
 	}
-	return roots
+
+	// Single batched check-ignore probe to collapse `dir/* + !dir/README.md` into
+	// the highest-level ignored ancestor directory `dir`.
+	var collapsedDirs []string
+	if len(candidateDirs) > 0 {
+		candList := make([]string, 0, len(candidateDirs))
+		for d := range candidateDirs {
+			candList = append(candList, d)
+		}
+		slices.Sort(candList)
+		var stdinBuf bytes.Buffer
+		for _, d := range candList {
+			stdinBuf.WriteString(d)
+			stdinBuf.WriteByte('/')
+			stdinBuf.WriteString(docReadsIgnoreProbeFile)
+			stdinBuf.WriteByte(0)
+		}
+		checkOut, checkErr := runGitCommandNoEnv(gitCtx, rootPath, stdinBuf.Bytes(),
+			"check-ignore", "-z", "--stdin")
+		if checkErr != nil && (gitCtx.Err() != nil || ctx.Err() != nil) {
+			return nil, true, true
+		}
+		var matchedDirs []string
+		suffix := "/" + docReadsIgnoreProbeFile
+		for _, raw := range bytes.Split(checkOut, []byte{0}) {
+			if len(raw) == 0 {
+				continue
+			}
+			p := filepath.ToSlash(string(raw))
+			if dir, ok := strings.CutSuffix(p, suffix); ok && dir != "" {
+				matchedDirs = append(matchedDirs, dir)
+			}
+		}
+		// Keep only the highest-level ignored ancestor directory (fewest slashes first).
+		slices.SortFunc(matchedDirs, func(a, b string) int {
+			if c := cmp.Compare(strings.Count(a, "/"), strings.Count(b, "/")); c != 0 {
+				return c
+			}
+			return cmp.Compare(a, b)
+		})
+		for _, d := range matchedDirs {
+			if !pathMatchesIgnoredRoot(d, collapsedDirs) {
+				collapsedDirs = append(collapsedDirs, d)
+			}
+		}
+	}
+
+	// Merge collapsed dirs, any remaining uncollapsed rawDirs, and doc-only rawFiles.
+	roots = append(roots, collapsedDirs...)
+	for _, d := range rawDirs {
+		if !pathMatchesIgnoredRoot(d, roots) {
+			roots = append(roots, d)
+		}
+	}
+	for _, f := range rawFiles {
+		if pathMatchesIgnoredRoot(f, roots) {
+			continue
+		}
+		if isProjectDocPath(f) {
+			roots = append(roots, f)
+		}
+	}
+	return roots, false, false
 }
 
-func scanIgnoredRootEntry(ctx context.Context, repoRoot, entry string) ([]string, bool) {
+func scanIgnoredRootEntry(ctx context.Context, repoRoot, entry string) ([]string, bool, bool) {
+	if ctx.Err() != nil {
+		return nil, true, true
+	}
 	absEntry := filepath.Join(repoRoot, filepath.FromSlash(entry))
 	info, err := os.Lstat(absEntry)
 	if err != nil || info.Mode()&fs.ModeSymlink != 0 {
-		return nil, false
+		return nil, false, false
 	}
 	if !info.IsDir() {
 		if isProjectDocPath(entry) {
-			return []string{entry}, false
+			return []string{entry}, false, false
 		}
-		return nil, false
+		return nil, false, false
 	}
 	if isNestedGitDir(absEntry) {
-		return nil, false
+		return nil, false, false
 	}
 	walkCtx, cancel := context.WithTimeout(ctx, docReadsWalkTimeout)
 	defer cancel()
 	var docs []string
 	truncated := false
+	timedOut := false
 	visited := 0
 	var walk func(absDir, relPrefix string)
 	walk = func(absDir, relPrefix string) {
 		if truncated || walkCtx.Err() != nil {
 			truncated = true
+			if walkCtx.Err() != nil {
+				timedOut = true
+			}
 			return
 		}
 		entries, err := os.ReadDir(absDir)
@@ -606,6 +772,7 @@ func scanIgnoredRootEntry(ctx context.Context, repoRoot, entry string) ([]string
 		for _, de := range entries {
 			if walkCtx.Err() != nil {
 				truncated = true
+				timedOut = true
 				return
 			}
 			visited++
@@ -632,25 +799,23 @@ func scanIgnoredRootEntry(ctx context.Context, repoRoot, entry string) ([]string
 		}
 	}
 	walk(absEntry, entry)
-	return docs, truncated
+	return docs, truncated, timedOut
 }
 
-func gitListProjectDocs(ctx context.Context, rootPath string) ([]string, bool) {
+func gitListProjectDocs(ctx context.Context, rootPath string) (tracked []string, untracked []string, ok bool) {
 	gitCtx, cancel := context.WithTimeout(ctx, docReadsGitTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(gitCtx, "git", "--no-replace-objects", "-C", rootPath, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "GIT_") {
-			cmd.Env = append(cmd.Env, kv)
-		}
-	}
-	out, err := cmd.Output()
+	cachedOut, err := runGitCommandNoEnv(gitCtx, rootPath, nil, "ls-files", "-z", "--cached")
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
+	othersOut, err := runGitCommandNoEnv(gitCtx, rootPath, nil, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, nil, false
+	}
+
 	seen := make(map[string]struct{})
-	var paths []string
-	for _, raw := range bytes.Split(out, []byte{0}) {
+	for _, raw := range bytes.Split(cachedOut, []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
@@ -662,13 +827,36 @@ func gitListProjectDocs(ctx context.Context, rootPath string) ([]string, bool) {
 			continue
 		}
 		info, statErr := os.Lstat(filepath.Join(rootPath, filepath.FromSlash(p)))
-		if statErr != nil || info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+		if statErr != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		seen[p] = struct{}{}
-		paths = append(paths, p)
+		tracked = append(tracked, p)
 	}
-	return paths, true
+
+	nestedCache := make(map[string]bool)
+	for _, raw := range bytes.Split(othersOut, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		p := filepath.ToSlash(string(raw))
+		if !isProjectDocPath(p) || hasHardExcludedDirSegment(p) {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		if isInsideNestedGitRepo(rootPath, p, nestedCache) {
+			continue
+		}
+		info, statErr := os.Lstat(filepath.Join(rootPath, filepath.FromSlash(p)))
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seen[p] = struct{}{}
+		untracked = append(untracked, p)
+	}
+	return tracked, untracked, true
 }
 
 func walkProjectDocsBounded(ctx context.Context, rootPath string) (canonicalMap map[string]string, onDisk map[string]bool, truncated bool) {
@@ -842,8 +1030,23 @@ func docRelExistsOnDisk(aliases []string, rel string) bool {
 		if root == "" {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(root, nativeRel))
-		if err == nil && info.Mode().IsRegular() {
+		fullPath := filepath.Join(root, nativeRel)
+		info, err := os.Lstat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		resolvedRoot, err1 := filepath.EvalSymlinks(root)
+		resolvedFull, err2 := filepath.EvalSymlinks(fullPath)
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		resolvedRoot = filepath.Clean(resolvedRoot)
+		resolvedFull = filepath.Clean(resolvedFull)
+		prefix := resolvedRoot
+		if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+			prefix += string(filepath.Separator)
+		}
+		if strings.HasPrefix(resolvedFull, prefix) {
 			return true
 		}
 	}
@@ -879,6 +1082,9 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		dailySets                [docReadsDailyBuckets]map[string]struct{}
 		sessions30d              map[string]struct{}
 		sessions90d              map[string]struct{}
+		rootDailySets            [docReadsDailyBuckets]map[string]struct{}
+		rootSessions30d          map[string]struct{}
+		rootSessions90d          map[string]struct{}
 		lastReadAt30d            string
 		lastReadAt90d            string
 	}
@@ -899,6 +1105,9 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		if !isProjectDocPath(canonical) {
 			return nil
 		}
+		if !diskDocs.trackedSet[canonical] && hasHardExcludedDirSegment(canonical) {
+			return nil
+		}
 		agg, ok := aggs[canonical]
 		if !ok {
 			agg = &docAgg{
@@ -908,6 +1117,8 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				subagentSessions: make(map[string]struct{}),
 				sessions30d:      make(map[string]struct{}),
 				sessions90d:      make(map[string]struct{}),
+				rootSessions30d:  make(map[string]struct{}),
+				rootSessions90d:  make(map[string]struct{}),
 			}
 			aggs[canonical] = agg
 			aggByLower[strings.ToLower(canonical)] = canonical
@@ -1007,11 +1218,17 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				agg.dailySets[bucket][openableSessKey] = struct{}{}
 				agg.sessions90d[openableSessKey] = struct{}{}
 				activeSessions90d[openableSessKey] = struct{}{}
+				if agg.rootDailySets[bucket] == nil {
+					agg.rootDailySets[bucket] = make(map[string]struct{})
+				}
+				agg.rootDailySets[bucket][rootKey] = struct{}{}
+				agg.rootSessions90d[rootKey] = struct{}{}
 				if eventTimeAfter(eventAt, agg.lastReadAt90d) {
 					agg.lastReadAt90d = eventAt
 				}
 				if daysAgo < 30 {
 					agg.sessions30d[openableSessKey] = struct{}{}
+					agg.rootSessions30d[rootKey] = struct{}{}
 					activeSessions30d[openableSessKey] = struct{}{}
 					if eventTimeAfter(eventAt, agg.lastReadAt30d) {
 						agg.lastReadAt30d = eventAt
@@ -1105,7 +1322,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			if baseDir == "" {
 				continue
 			}
-			subDocs, subTrunc := scanIgnoredRootEntry(ctx, baseDir, igRoot)
+			subDocs, subTrunc, _ := scanIgnoredRootEntry(ctx, baseDir, igRoot)
 			if subTrunc {
 				diskTruncated = true
 			}
@@ -1169,7 +1386,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			LateOrPostErrorTurnCount: agg.lateOrPostErrorTurnCount,
 			LastReadAt:               agg.lastReadAt,
 			ExistsOnDisk:             isOnDisk(agg.path),
-			GitIgnored:               pathMatchesIgnoredRoot(agg.path, diskDocs.ignoredRoots),
+			GitIgnored:               !diskDocs.trackedSet[agg.path] && pathMatchesIgnoredRoot(agg.path, diskDocs.ignoredRoots),
 			DailySessions:            daily,
 			Sessions30d:              len(agg.sessions30d),
 			Sessions90d:              len(agg.sessions90d),
@@ -1183,20 +1400,20 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			for k := range agg.rootSessions {
 				da.rootSessions[k] = struct{}{}
 			}
-			for k := range agg.sessions30d {
+			for k := range agg.rootSessions30d {
 				da.sessions30d[k] = struct{}{}
 			}
-			for k := range agg.sessions90d {
+			for k := range agg.rootSessions90d {
 				da.sessions90d[k] = struct{}{}
 			}
 			for i := range docReadsDailyBuckets {
-				if len(agg.dailySets[i]) == 0 {
+				if len(agg.rootDailySets[i]) == 0 {
 					continue
 				}
 				if da.dailySets[i] == nil {
-					da.dailySets[i] = make(map[string]struct{}, len(agg.dailySets[i]))
+					da.dailySets[i] = make(map[string]struct{}, len(agg.rootDailySets[i]))
 				}
-				for k := range agg.dailySets[i] {
+				for k := range agg.rootDailySets[i] {
 					da.dailySets[i][k] = struct{}{}
 				}
 			}
@@ -1313,6 +1530,10 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 	displayPath := reqPath
 	if mapped, ok := diskDocs.canonicalMap[targetLower]; ok {
 		displayPath = mapped
+	}
+	if !diskDocs.trackedSet[displayPath] && hasHardExcludedDirSegment(displayPath) {
+		writeDomainError(w, domain.ErrInvalidArgument)
+		return
 	}
 
 	type sessionKey struct {

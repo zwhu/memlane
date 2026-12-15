@@ -2,7 +2,6 @@ package domain
 
 import (
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -224,35 +223,30 @@ func ProjectRelativeReadPathForSession(rawPath, cwd string, canonicalAliases []s
 		return "", false
 	}
 
-	hasSessionFilter := false
+	if len(sessionIDs) == 0 {
+		return "", false
+	}
 	matchedSession := false
 	for _, sid := range sessionIDs {
 		sid = strings.TrimSpace(sid)
 		if sid == "" {
 			continue
 		}
-		hasSessionFilter = true
-		stripped := strings.TrimPrefix(strings.ToLower(sid), "antigravity-")
+		lowerSID := strings.ToLower(sid)
+		stripped := lowerSID
+		for _, prefix := range []string{"antigravity-", "antigravity_", "agy-", "agy_"} {
+			if strings.HasPrefix(stripped, prefix) {
+				stripped = strings.TrimPrefix(stripped, prefix)
+				break
+			}
+		}
 		if strings.EqualFold(convUUID, sid) || strings.EqualFold(convUUID, stripped) {
 			matchedSession = true
 			break
 		}
 	}
-	if hasSessionFilter && !matchedSession {
-		// Allow when the file genuinely exists in one of the project's canonical roots.
-		exists := false
-		for _, alias := range canonicalAliases {
-			if alias == "" || !filepath.IsAbs(alias) {
-				continue
-			}
-			if _, err := os.Lstat(filepath.Join(alias, filepath.FromSlash(rel))); err == nil {
-				exists = true
-				break
-			}
-		}
-		if !exists {
-			return "", false
-		}
+	if !matchedSession {
+		return "", false
 	}
 	return rel, true
 }

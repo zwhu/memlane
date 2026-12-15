@@ -157,18 +157,34 @@ func TestProjectRelativeReadPathForSessionDeletedAntigravityWorktree(t *testing.
 	}
 	aliases := CanonicalProjectAliases([]string{mainRepo})
 
-	// Deleted worktree matching session UUID (with antigravity- prefix stripped).
+	// Deleted worktree matching session UUID across all 4 Antigravity prefixes.
 	wtFile := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1/docs/deleted_legacy.md"
-	got, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases, "antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6")
-	if !ok || got != "docs/deleted_legacy.md" {
-		t.Fatalf("matching conv-uuid worktree = (%q, %v), want (docs/deleted_legacy.md, true)", got, ok)
+	for _, sid := range []string{
+		"4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"antigravity-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"antigravity_4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"agy-4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+		"agy_4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6",
+	} {
+		got, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases, sid)
+		if !ok || got != "docs/deleted_legacy.md" {
+			t.Fatalf("sid=%q matching conv-uuid worktree = (%q, %v), want (docs/deleted_legacy.md, true)", sid, got, ok)
+		}
 	}
 
-	// Relative path with deleted worktree cwd.
+	// Relative path with deleted worktree cwd matching session UUID.
 	wtCWD := "/Users/dev/.gemini/antigravity/worktrees/4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6/swarm-worker-1"
-	got, ok = ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "other-session")
+	got, ok := ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "4c7c2cec-3a7e-4e2e-aa98-d82f20ef3cb6")
 	if !ok || got != "AGENTS.md" {
-		t.Fatalf("existing file in main repo via deleted worktree = (%q, %v), want (AGENTS.md, true)", got, ok)
+		t.Fatalf("relative path in matching deleted worktree = (%q, %v), want (AGENTS.md, true)", got, ok)
+	}
+
+	// Cross-session deleted worktree MUST be rejected even when AGENTS.md exists in mainRepo!
+	if rel, ok := ProjectRelativeReadPathForSession("AGENTS.md", wtCWD, aliases, "other-session"); ok {
+		t.Fatalf("expected cross-session deleted worktree AGENTS.md rejected, got (%q, true)", rel)
+	}
+	if rel, ok := ProjectRelativeReadPathForSession(wtFile, "", aliases); ok {
+		t.Fatalf("expected deleted worktree with empty sessionIDs rejected, got (%q, true)", rel)
 	}
 
 	// Sensitive path inside deleted worktree MUST still be rejected.
