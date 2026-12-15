@@ -203,3 +203,76 @@ func TestExtractCandidateDirectReadPaths(t *testing.T) {
 		t.Fatalf("candidate exec read = %v, want [AGENTS.md]", got)
 	}
 }
+
+func TestExtractCodeModeExecAdversarialEscapesRegexAndTemplates(t *testing.T) {
+	// 1. Hex/Unicode/octal escapes must be rejected so `cat \x3e` cannot look like a read.
+	for _, js := range []string{
+		`await tools.exec_command({ cmd: "cat \x3e docs/a.md" })`,
+		`await tools.exec_command({ cmd: "cat \u003e docs/a.md" })`,
+		`await tools.exec_command({ cmd: "cat \x3b rm docs/a.md" })`,
+		`await tools.exec_command({ cmd: "cat \0 docs/a.md" })`,
+	} {
+		if calls := ExtractCodeModeExecCommands(js); len(calls) != 0 {
+			t.Errorf("expected unsafe escape call %q to be skipped, got %+v", js, calls)
+		}
+	}
+
+	// 2. Regex literal containing single quote must not swallow subsequent real calls.
+	jsWithRegexQuote := `
+const s = text.replace(/'/g, "");
+await tools.exec_command({ cmd: "cat AGENTS.md" });
+`
+	got := ExtractCodeModeExecCommands(jsWithRegexQuote)
+	if !slices.Equal(got, []ExecCommandCall{{Cmd: "cat AGENTS.md"}}) {
+		t.Fatalf("regex single-quote flipped state: got %+v", got)
+	}
+
+	// 3. Regex literal containing double quote must not flip string state to extract forged calls.
+	jsForgedAfterRegex := `
+const re = /"/;
+const msg = "do not run tools.exec_command({ cmd: 'cat AGENTS.md' })";
+`
+	if calls := ExtractCodeModeExecCommands(jsForgedAfterRegex); len(calls) != 0 {
+		t.Fatalf("forged call inside string after regex was extracted: %+v", calls)
+	}
+
+	// 4. Template literal interpolation `${ ... }` extracts real call while skipping text outside.
+	jsTemplate := "const msg = `prefix ${await tools.exec_command({ cmd: \"cat docs/guide.md\" })} tools.exec_command({ cmd: 'cat ignored.md' })`;"
+	got = ExtractCodeModeExecCommands(jsTemplate)
+	if !slices.Equal(got, []ExecCommandCall{{Cmd: "cat docs/guide.md"}}) {
+		t.Fatalf("template interpolation got %+v, want [cat docs/guide.md]", got)
+	}
+}
+
+func TestExtractTraceDirectReadPathsExecJSONAndCWDPriority(t *testing.T) {
+	proj := testProjector("/repo")
+
+	// 1. Live gateway trace passes hooks.ResolveTraceCommand(fields) where JSON-stringified
+	// arguments populate command.Text with raw JSON. extractExecCodeText must unwrap it first.
+	execFields := map[string]any{
+		"tool_name": "exec",
+		"workspace": "/repo",
+		"arguments": `{"code":"await tools.exec_command({cmd:\"nl -ba docs/roadmap.md\"})"}`,
+	}
+	cmd := hooks.ResolveTraceCommand(execFields)
+	got := ExtractTraceDirectReadPaths(execFields, cmd, "", proj)
+	if !slices.Equal(got, []string{"docs/roadmap.md"}) {
+		t.Fatalf("exec JSON arguments with ResolveTraceCommand = %v, want [docs/roadmap.md]", got)
+	}
+
+	// 2. Tool-level workdir inside method_params must override outer workspace/cwd.
+	shellFields := map[string]any{
+		"tool_name": "bash",
+		"workspace": "/repo",
+		"cwd":       "/repo",
+		"method_params": map[string]any{
+			"cmd":     "cat AGENTS.md",
+			"workdir": "/repo/app",
+		},
+	}
+	shellCmd := hooks.ResolveTraceCommand(shellFields)
+	got = ExtractTraceDirectReadPaths(shellFields, shellCmd, "/repo", proj)
+	if !slices.Equal(got, []string{"app/AGENTS.md"}) {
+		t.Fatalf("inner workdir priority = %v, want [app/AGENTS.md]", got)
+	}
+}

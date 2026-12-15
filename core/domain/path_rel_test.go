@@ -46,6 +46,21 @@ func TestProjectRelativeReadPath(t *testing.T) {
 	if err := os.WriteFile(outsideFile, []byte("# outside\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	outsideSub := filepath.Join(dir, "outside_dir", "sub")
+	if err := os.MkdirAll(outsideSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "outside_dir", "customer_contract.md"), []byte("secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	vendorLink := filepath.Join(realRepo, "vendor_link")
+	if err := os.Symlink(outsideSub, vendorLink); err != nil {
+		t.Fatal(err)
+	}
+	cwdLink := filepath.Join(dir, "current-sub")
+	if err := os.Symlink(subDir, cwdLink); err != nil {
+		t.Fatal(err)
+	}
 
 	aliases := CanonicalProjectAliases([]string{realRepo})
 
@@ -58,11 +73,18 @@ func TestProjectRelativeReadPath(t *testing.T) {
 	}{
 		{"absolute file", existingFile, "", "docs/architecture/boundaries.md", true},
 		{"file URI with hash line range", "file://" + existingFile + "#L10-L20", "", "docs/architecture/boundaries.md", true},
+		{"file URI localhost", "file://localhost" + existingFile, "", "docs/architecture/boundaries.md", true},
+		{"file URI non-localhost host rejected", "file://host/etc/hosts", realRepo, "", false},
+		{"file URI relative rejected", "file://AGENTS.md", realRepo, "", false},
 		{"colon line range", existingFile + ":12-34", "", "docs/architecture/boundaries.md", true},
 		{"symlinked repo root", filepath.Join(linkRepo, "docs", "architecture", "boundaries.md"), "", "docs/architecture/boundaries.md", true},
 		{"deleted historical file under existing parent", filepath.Join(linkRepo, "docs", "architecture", "deleted_legacy.md"), "", "docs/architecture/deleted_legacy.md", true},
 		{"relative with absolute cwd", "boundaries.md", subDir, "docs/architecture/boundaries.md", true},
 		{"relative with parent traversal inside repo", "../overview.md", subDir, "docs/overview.md", true},
+		{"symlinked cwd into repo with parent traversal", "../overview.md", cwdLink, "docs/overview.md", true},
+		{"symlink to outside cwd with parent traversal rejected", "../customer_contract.md", vendorLink, "", false},
+		{"absolute path via outside symlink and dotdot rejected", realRepo + "/vendor_link/../customer_contract.md", "", "", false},
+		{"relative path via outside symlink and dotdot rejected", "vendor_link/../customer_contract.md", realRepo, "", false},
 		{"bare relative without cwd rejected", "AGENTS.md", "", "", false},
 		{"bare relative with relative cwd rejected", "AGENTS.md", "docs", "", false},
 		{"tilde path rejected", "~/.aws/credentials", realRepo, "", false},

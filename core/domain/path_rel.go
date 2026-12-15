@@ -70,8 +70,15 @@ func ProjectRelativeReadPath(rawPath, cwd string, canonicalAliases []string) (st
 	if cleaned == "" || strings.ContainsAny(cleaned, "\x00\r\n") {
 		return "", false
 	}
-	if strings.HasPrefix(cleaned, "file://") {
-		cleaned = strings.TrimSpace(strings.TrimPrefix(cleaned, "file://"))
+	if len(cleaned) >= len("file://") && strings.EqualFold(cleaned[:len("file://")], "file://") {
+		rest := strings.TrimSpace(cleaned[len("file://"):])
+		if len(rest) >= len("localhost/") && strings.EqualFold(rest[:len("localhost/")], "localhost/") {
+			rest = rest[len("localhost"):]
+		}
+		if !filepath.IsAbs(rest) {
+			return "", false
+		}
+		cleaned = rest
 	}
 	cleaned = readPathLineHashSuffix.ReplaceAllString(cleaned, "")
 	cleaned = readPathLineColonSuffix.ReplaceAllString(strings.TrimSuffix(cleaned, ":"), "")
@@ -80,17 +87,22 @@ func ProjectRelativeReadPath(rawPath, cwd string, canonicalAliases []string) (st
 		return "", false
 	}
 
-	absPath := cleaned
-	if !filepath.IsAbs(absPath) {
+	var baseAbs string
+	if filepath.IsAbs(cleaned) {
+		baseAbs = string(filepath.Separator)
+	} else {
 		cwd = strings.TrimSpace(cwd)
 		if cwd == "" || !filepath.IsAbs(cwd) || strings.ContainsAny(cwd, "\x00\r\n") ||
 			strings.HasPrefix(cwd, "~") || strings.HasPrefix(cwd, "$") {
 			return "", false
 		}
-		absPath = filepath.Join(cwd, absPath)
+		baseAbs = CanonicalWorkspacePath(cwd)
+		if baseAbs == "" {
+			return "", false
+		}
 	}
 
-	target := CanonicalWorkspacePath(absPath)
+	target := resolvePathWithSymlinkParents(baseAbs, cleaned)
 	if target == "" {
 		return "", false
 	}
@@ -118,4 +130,34 @@ func ProjectRelativeReadPath(rawPath, cwd string, canonicalAliases []string) (st
 		return "", false
 	}
 	return rel, true
+}
+
+// resolvePathWithSymlinkParents resolves relOrAbs from canonical baseAbs while
+// resolving symlinks on the accumulated prefix before stepping up any ".."
+// segment, matching POSIX kernel path lookup so `<symlink-to-outside>/..`
+// cannot collapse lexically back inside the repository.
+func resolvePathWithSymlinkParents(baseAbs, relOrAbs string) string {
+	slashPath := filepath.ToSlash(relOrAbs)
+	if !strings.Contains(slashPath, "..") {
+		if filepath.IsAbs(relOrAbs) {
+			return CanonicalWorkspacePath(relOrAbs)
+		}
+		return CanonicalWorkspacePath(filepath.Join(baseAbs, relOrAbs))
+	}
+	cur := baseAbs
+	for _, seg := range strings.Split(slashPath, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			cur = CanonicalWorkspacePath(cur)
+			if cur == "" {
+				return ""
+			}
+			cur = filepath.Dir(cur)
+		default:
+			cur = filepath.Join(cur, seg)
+		}
+	}
+	return CanonicalWorkspacePath(cur)
 }

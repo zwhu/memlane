@@ -2,6 +2,7 @@ package tracepolicy
 
 import (
 	"encoding/json"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -60,10 +61,6 @@ var directReadPathListKeys = map[string]bool{
 var directReadEnvelopeKeys = map[string]bool{
 	"method_params": true, "tool_input": true, "params": true,
 	"arguments": true, "args": true, "input": true,
-}
-
-var directReadCWDKeys = map[string]bool{
-	"cwd": true, "workdir": true, "working_directory": true, "workspace": true, "root_path": true,
 }
 
 var directReadSedRule = traceArgRule{separator: true}
@@ -197,9 +194,9 @@ func ExtractTraceDirectReadPaths(fields map[string]any, command hooks.TraceComma
 		if command.Ambiguous {
 			return nil
 		}
-		js := command.Text
+		js := extractExecCodeText(fields)
 		if js == "" {
-			js = extractExecCodeText(fields)
+			js = command.Text
 		}
 		for _, call := range ExtractCodeModeExecCommands(js) {
 			callCWD := call.Workdir
@@ -265,62 +262,57 @@ func ExtractCandidateDirectReadPaths(cand DirectReadCandidate, proj PathProjecto
 	return out
 }
 
-func extractTraceCWD(fields map[string]any) string {
-	var found string
-	var visit func(layer map[string]any, depth int)
-	visit = func(layer map[string]any, depth int) {
-		if found != "" {
-			return
-		}
-		for _, key := range []string{"cwd", "workdir", "working_directory", "workspace", "root_path"} {
-			if raw, ok := layer[key].(string); ok {
-				if trimmed := strings.TrimSpace(raw); trimmed != "" {
-					found = trimmed
-					return
-				}
-			}
-		}
-		for key, raw := range layer {
-			name := strings.ToLower(strings.TrimSpace(key))
-			if directReadCWDKeys[name] {
-				if text, ok := raw.(string); ok {
-					if trimmed := strings.TrimSpace(text); trimmed != "" {
-						found = trimmed
-						return
-					}
-				}
-			}
-		}
-		if depth > 0 {
-			return
-		}
-		for key, raw := range layer {
-			if !directReadEnvelopeKeys[strings.ToLower(strings.TrimSpace(key))] {
+var directReadCWDPriority = []string{"cwd", "workdir", "working_directory", "workspace", "root_path"}
+
+func extractLayerCWD(layer map[string]any) string {
+	keys := slices.Sorted(maps.Keys(layer))
+	for _, want := range directReadCWDPriority {
+		for _, key := range keys {
+			if strings.ToLower(strings.TrimSpace(key)) != want {
 				continue
 			}
-			switch v := raw.(type) {
-			case map[string]any:
-				visit(v, depth+1)
-			case string:
-				var nested map[string]any
-				if json.Unmarshal([]byte(v), &nested) == nil {
-					visit(nested, depth+1)
+			if text, ok := layer[key].(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					return trimmed
 				}
-			}
-			if found != "" {
-				return
 			}
 		}
 	}
-	visit(fields, 0)
-	return found
+	return ""
+}
+
+// extractTraceCWD resolves the effective working directory for a trace event.
+// Tool-level parameter containers (depth 1) take precedence over outer event
+// metadata (depth 0), and within each layer keys are checked in deterministic
+// priority order: cwd -> workdir -> working_directory -> workspace -> root_path.
+func extractTraceCWD(fields map[string]any) string {
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if !directReadEnvelopeKeys[strings.ToLower(strings.TrimSpace(key))] {
+			continue
+		}
+		switch v := fields[key].(type) {
+		case map[string]any:
+			if found := extractLayerCWD(v); found != "" {
+				return found
+			}
+		case string:
+			var nested map[string]any
+			if json.Unmarshal([]byte(v), &nested) == nil {
+				if found := extractLayerCWD(nested); found != "" {
+					return found
+				}
+			}
+		}
+	}
+	return extractLayerCWD(fields)
 }
 
 func extractTraceReadPathArgs(fields map[string]any) []string {
 	var paths []string
 	var visit func(layer map[string]any, depth int)
 	visit = func(layer map[string]any, depth int) {
-		for key, raw := range layer {
+		for _, key := range slices.Sorted(maps.Keys(layer)) {
+			raw := layer[key]
 			name := strings.ToLower(strings.TrimSpace(key))
 			switch value := raw.(type) {
 			case string:
@@ -364,62 +356,69 @@ func extractTraceReadPathArgs(fields map[string]any) []string {
 	return paths
 }
 
-func extractExecCodeText(fields map[string]any) string {
-	var code string
-	var visit func(layer map[string]any, depth int)
-	visit = func(layer map[string]any, depth int) {
-		if code != "" {
-			return
-		}
-		for _, key := range []string{"code", "script", "input", "cmd", "command"} {
-			if text, ok := layer[key].(string); ok {
-				if trimmed := strings.TrimSpace(text); trimmed != "" {
-					code = trimmed
-					return
-				}
-			}
-		}
-		if depth > 0 {
-			return
-		}
-		for key, raw := range layer {
-			if !directReadEnvelopeKeys[strings.ToLower(strings.TrimSpace(key))] {
+func extractLayerExecCode(layer map[string]any) string {
+	keys := slices.Sorted(maps.Keys(layer))
+	for _, want := range []string{"code", "script", "input", "cmd", "command"} {
+		for _, key := range keys {
+			if strings.ToLower(strings.TrimSpace(key)) != want {
 				continue
 			}
-			switch v := raw.(type) {
-			case map[string]any:
-				visit(v, depth+1)
-			case string:
-				var nested map[string]any
-				if json.Unmarshal([]byte(v), &nested) == nil {
-					visit(nested, depth+1)
-				} else if trimmed := strings.TrimSpace(v); trimmed != "" {
-					code = trimmed
-					return
+			if text, ok := layer[key].(string); ok {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					return trimmed
 				}
-			}
-			if code != "" {
-				return
 			}
 		}
 	}
-	visit(fields, 0)
-	return code
+	return ""
+}
+
+func extractExecCodeText(fields map[string]any) string {
+	// Prefer decoded nested parameter envelopes before outer raw fields so
+	// JSON-encoded arguments like `{"code":"..."}` are unwrapped properly.
+	for _, key := range slices.Sorted(maps.Keys(fields)) {
+		if !directReadEnvelopeKeys[strings.ToLower(strings.TrimSpace(key))] {
+			continue
+		}
+		switch v := fields[key].(type) {
+		case map[string]any:
+			if code := extractLayerExecCode(v); code != "" {
+				return code
+			}
+		case string:
+			var nested map[string]any
+			if json.Unmarshal([]byte(v), &nested) == nil {
+				if code := extractLayerExecCode(nested); code != "" {
+					return code
+				}
+			} else if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return extractLayerExecCode(fields)
 }
 
 // ExtractCodeModeExecCommands scans a JS snippet for literal
 // `tools.exec_command({ ... })` invocations and extracts pure single/double
 // quoted string literal `cmd` and optional `workdir` fields. Calls with
-// template literals, concatenations, or non-literal `cmd`/`workdir` values
-// are conservatively skipped.
+// template literals, concatenations, unsafe escape sequences, or non-literal
+// `cmd`/`workdir` values are conservatively skipped.
 func ExtractCodeModeExecCommands(js string) []ExecCommandCall {
 	if !strings.Contains(js, "exec_command") {
 		return nil
 	}
 	var calls []ExecCommandCall
+	var tmplBraceDepths []int
+	canStartRegex := true
 	n := len(js)
 	for i := 0; i < n; {
 		c := js[i]
+		// Skip whitespace without changing regex context.
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			i++
+			continue
+		}
 		// Skip JS line comments.
 		if c == '/' && i+1 < n && js[i+1] == '/' {
 			i += 2
@@ -439,10 +438,58 @@ func ExtractCodeModeExecCommands(js string) []ExecCommandCall {
 			}
 			continue
 		}
-		// Skip JS string/template literals at top level so strings containing
-		// "tools.exec_command" are not mistaken for calls.
-		if c == '\'' || c == '"' || c == '`' {
+		// Skip JS regex literal when in expression-start context.
+		if c == '/' && canStartRegex {
+			i = skipJSRegexLiteral(js, i)
+			canStartRegex = false
+			continue
+		}
+		// Skip single/double-quoted JS string literals.
+		if c == '\'' || c == '"' {
 			i = skipJSString(js, i)
+			canStartRegex = false
+			continue
+		}
+		// Handle JS template literals, including nested `${ ... }` expressions.
+		if c == '`' {
+			var enteredExpr bool
+			i, enteredExpr = scanJSTemplateSegment(js, i+1)
+			if enteredExpr {
+				tmplBraceDepths = append(tmplBraceDepths, 0)
+				canStartRegex = true
+			} else {
+				canStartRegex = false
+			}
+			continue
+		}
+		// Track brace depth inside template `${ ... }` interpolations.
+		if c == '{' {
+			if len(tmplBraceDepths) > 0 {
+				tmplBraceDepths[len(tmplBraceDepths)-1]++
+			}
+			canStartRegex = true
+			i++
+			continue
+		}
+		if c == '}' {
+			if len(tmplBraceDepths) > 0 {
+				top := len(tmplBraceDepths) - 1
+				if tmplBraceDepths[top] == 0 {
+					tmplBraceDepths = tmplBraceDepths[:top]
+					var enteredExpr bool
+					i, enteredExpr = scanJSTemplateSegment(js, i+1)
+					if enteredExpr {
+						tmplBraceDepths = append(tmplBraceDepths, 0)
+						canStartRegex = true
+					} else {
+						canStartRegex = false
+					}
+					continue
+				}
+				tmplBraceDepths[top]--
+			}
+			canStartRegex = false
+			i++
 			continue
 		}
 		if strings.HasPrefix(js[i:], "tools") && (i == 0 || !isJSIdentChar(js[i-1])) {
@@ -460,15 +507,97 @@ func ExtractCodeModeExecCommands(js string) []ExecCommandCall {
 								calls = append(calls, call)
 							}
 							i = nextPos
+							canStartRegex = false
 							continue
 						}
 					}
 				}
 			}
 		}
+		// Scan identifiers/keywords to keep regex-start context accurate.
+		if isJSIdentStart(c) {
+			start := i
+			i++
+			for i < n && isJSIdentChar(js[i]) {
+				i++
+			}
+			canStartRegex = jsKeywordAllowsRegex(js[start:i])
+			continue
+		}
+		if c >= '0' && c <= '9' {
+			i++
+			for i < n && (isJSIdentChar(js[i]) || js[i] == '.') {
+				i++
+			}
+			canStartRegex = false
+			continue
+		}
+		switch c {
+		case '(', '[', ',', ';', ':', '=', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>', '/':
+			canStartRegex = true
+		case ')', ']':
+			canStartRegex = false
+		}
 		i++
 	}
 	return calls
+}
+
+func jsKeywordAllowsRegex(word string) bool {
+	switch word {
+	case "return", "typeof", "void", "delete", "throw", "new", "in", "instanceof", "case", "of", "await", "yield":
+		return true
+	}
+	return false
+}
+
+func skipJSRegexLiteral(s string, i int) int {
+	n := len(s)
+	i++ // consume opening '/'
+	inClass := false
+	for i < n {
+		c := s[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			// Unterminated regex literal; stop at line end.
+			return i
+		}
+		if c == '[' {
+			inClass = true
+		} else if c == ']' {
+			inClass = false
+		} else if c == '/' && !inClass {
+			i++ // consume closing '/'
+			for i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z')) {
+				i++
+			}
+			return i
+		}
+		i++
+	}
+	return n
+}
+
+func scanJSTemplateSegment(s string, i int) (int, bool) {
+	n := len(s)
+	for i < n {
+		c := s[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '`' {
+			return i + 1, false
+		}
+		if c == '$' && i+1 < n && s[i+1] == '{' {
+			return i + 2, true
+		}
+		i++
+	}
+	return n, false
 }
 
 func isJSIdentChar(c byte) bool {
@@ -548,7 +677,7 @@ func parseJSStringLiteral(s string, i int) (string, int, bool) {
 			}
 			i++
 			switch s[i] {
-			case '\\', '\'', '"':
+			case '\\', '\'', '"', '/':
 				b.WriteByte(s[i])
 			case 'n':
 				b.WriteByte('\n')
@@ -557,7 +686,9 @@ func parseJSStringLiteral(s string, i int) (string, int, bool) {
 			case 't':
 				b.WriteByte('\t')
 			default:
-				b.WriteByte(s[i])
+				// Reject hex/unicode/octal/unknown escapes (e.g. \x3e, \u003e, \0)
+				// so obfuscated shell operators can never be misread as literals.
+				return "", i, false
 			}
 			i++
 			continue

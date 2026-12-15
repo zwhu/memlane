@@ -250,7 +250,30 @@ func secretRule(value string) string {
 // capture path blacklist (credentials, private keys, env files, secret config
 // files, or sensitive dot-directories such as .aws/, .ssh/, .kube/, .gnupg/).
 func IsSensitiveCapturePath(p string) bool {
-	return sensitiveRule([]string{p}) != ""
+	if sensitiveRule([]string{p}) != "" {
+		return true
+	}
+	cleaned := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if cleaned == "" {
+		return false
+	}
+	name := strings.ToLower(path.Base(cleaned))
+	switch name {
+	case "credentials", ".secret", ".secrets", "secret", "secrets":
+		return true
+	}
+	ext := path.Ext(name)
+	switch ext {
+	case ".secret", ".secrets":
+		return true
+	}
+	if strings.Contains(name, "secret") {
+		switch ext {
+		case ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".env", ".txt", ".properties":
+			return true
+		}
+	}
+	return false
 }
 
 func sensitiveRule(paths []string) string {
@@ -261,23 +284,15 @@ func sensitiveRule(paths []string) string {
 		}
 		name := strings.ToLower(path.Base(cleaned))
 		switch name {
-		case ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc",
-			"credentials", "credentials.json", ".secrets", "secrets", "secret":
+		case ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", ".netrc", ".npmrc", ".pypirc", "credentials.json":
 			return name
 		}
 		if strings.HasPrefix(name, ".env.") {
 			return ".env.*"
 		}
-		ext := path.Ext(name)
-		switch ext {
+		switch ext := path.Ext(name); ext {
 		case ".key", ".pem", ".p12", ".pfx", ".jks":
 			return "*" + ext
-		}
-		if strings.Contains(name, "secret") {
-			switch ext {
-			case "", ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".cfg", ".env", ".txt", ".properties":
-				return "*secret*"
-			}
 		}
 		for _, seg := range strings.Split(strings.ToLower(cleaned), "/") {
 			switch seg {
