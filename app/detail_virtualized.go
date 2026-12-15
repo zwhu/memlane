@@ -120,9 +120,48 @@ func appendTraceRows(rows []detailRow, a *App, s *pane, i Item, traces []Trace, 
 	return rows
 }
 
+const sessionLoadingSkeletonDelay = 120 * time.Millisecond
+
+func normalizeSessionReadRelPath(raw string) string {
+	return strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/")), "./")
+}
+
+func sameNormalizedDocReadPath(a, b string) bool {
+	na, nb := normalizeSessionReadRelPath(a), normalizeSessionReadRelPath(b)
+	return na != "" && nb != "" && strings.EqualFold(na, nb)
+}
+
+func sessionLoadingSkeletonDue(c *ui.Context, s *pane) bool {
+	if s == nil || !s.Reading {
+		return false
+	}
+	if !s.SessionReadDelayArmed && s.SessionReadStartedAt.IsZero() {
+		return true
+	}
+	if c == nil {
+		return !s.SessionReadStartedAt.IsZero() && time.Since(s.SessionReadStartedAt) >= sessionLoadingSkeletonDelay
+	}
+	now := c.Now()
+	if s.SessionReadStartedAt.IsZero() || s.SessionReadStartedAt.After(now) {
+		s.SessionReadStartedAt = now
+		c.After(sessionLoadingSkeletonDelay)
+		return false
+	}
+	elapsed := now.Sub(s.SessionReadStartedAt)
+	if elapsed >= sessionLoadingSkeletonDelay {
+		return true
+	}
+	c.After(sessionLoadingSkeletonDelay - elapsed)
+	return false
+}
+
 func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
+	return buildSessionDetailRowsAt(nil, a, s, i, paged)
+}
+
+func buildSessionDetailRowsAt(c *ui.Context, a *App, s *pane, i Item, paged bool) []detailRow {
 	if i.Detail == nil {
-		if s != nil && s.Reading && (s.SessionReadStartedAt.IsZero() || time.Since(s.SessionReadStartedAt) >= 120*time.Millisecond) {
+		if sessionLoadingSkeletonDue(c, s) {
 			return []detailRow{{kind: detailRowLoadingSkeleton, key: "skeleton:" + i.Key()}}
 		}
 		return nil
@@ -144,6 +183,10 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 	}
 	tab := activeSessionTab(s, i)
 	page := sessionHistoryFor(s, i)
+	highlightPath := ""
+	if s != nil {
+		highlightPath = s.HighlightReadPath
+	}
 	if paged && tab == sessionTabSubagents && len(i.Subagents) > 0 {
 		rows := make([]detailRow, 0, len(i.Subagents)+2)
 		rows = append(rows, detailRow{kind: detailRowSubagentIntro, key: "sub-intro:" + i.Key()})
@@ -178,12 +221,22 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 			rows = append(rows, detailRow{kind: detailRowSessionEmpty, key: "empty-doc-reads:" + i.Key(), text: "没有读取项目文档"})
 		} else {
 			for _, p := range directPaths {
-				rows = append(rows, detailRow{kind: detailRowDocReadFile, key: uniqueKey("doc-read-d:" + p), filePath: p})
+				rows = append(rows, detailRow{
+					kind:          detailRowDocReadFile,
+					key:           uniqueKey("doc-read-d:" + p),
+					filePath:      p,
+					highlightRead: sameNormalizedDocReadPath(p, highlightPath),
+				})
 			}
 			if len(subagentOnlyPaths) > 0 {
 				rows = append(rows, detailRow{kind: detailRowDocReadGroup, key: "doc-read-sub-group:" + i.Key(), text: "子会话读取", first: len(directPaths) == 0})
 				for _, p := range subagentOnlyPaths {
-					rows = append(rows, detailRow{kind: detailRowDocReadFile, key: uniqueKey("doc-read-s:" + p), filePath: p})
+					rows = append(rows, detailRow{
+						kind:          detailRowDocReadFile,
+						key:           uniqueKey("doc-read-s:" + p),
+						filePath:      p,
+						highlightRead: sameNormalizedDocReadPath(p, highlightPath),
+					})
 				}
 			}
 		}
@@ -228,18 +281,17 @@ func buildSessionDetailRows(a *App, s *pane, i Item, paged bool) []detailRow {
 			Cache: a.detailChunks, Dataset: i.Dataset, ID: i.ID, Slot: slot,
 		})
 	}
-	targetReadLower := strings.ToLower(strings.TrimSpace(s.HighlightReadPath))
 	qaReadsTarget := func(q QA) bool {
-		if targetReadLower == "" {
+		if normalizeSessionReadRelPath(highlightPath) == "" {
 			return false
 		}
 		for _, rp := range q.ReadPaths {
-			if strings.ToLower(strings.TrimSpace(rp)) == targetReadLower {
+			if sameNormalizedDocReadPath(rp, highlightPath) {
 				return true
 			}
 		}
 		for _, rp := range q.SubagentReadPaths {
-			if strings.ToLower(strings.TrimSpace(rp)) == targetReadLower {
+			if sameNormalizedDocReadPath(rp, highlightPath) {
 				return true
 			}
 		}
@@ -314,18 +366,22 @@ func (a *App) renderDetailRowListAligned(c *ui.Context, s *pane, i Item, scrollK
 		for idx, row := range rows {
 			if row.sourceAnchor {
 				listState.ScrollTo(idx, ui.Start)
-				s.RevealItem = ""
 				break
 			}
+		}
+		if !s.Reading {
+			s.RevealItem = ""
 		}
 	}
 	if s.RevealItem == "__highlight_read__" {
 		for idx, row := range rows {
 			if row.highlightRead {
 				listState.ScrollTo(idx, ui.Center)
-				s.RevealItem = ""
 				break
 			}
+		}
+		if !s.Reading {
+			s.RevealItem = ""
 		}
 	}
 	mdOpts := a.v4MarkdownOptions(fsReading)
@@ -431,7 +487,7 @@ func (a *App) renderGlobalSessionDetail(c *ui.Context, s *pane, projectName stri
 		}
 		bodyRows = []detailRow{{kind: detailRowMissingHistory, key: "missing-hist:" + item.Key(), text: sessionHistoryUnavailable(reason)}}
 	} else {
-		bodyRows = buildSessionDetailRows(a, s, item, paged)
+		bodyRows = buildSessionDetailRowsAt(c, a, s, item, paged)
 	}
 	rows := prependHeaderRow(item.Key(), hasBanner, headerFn, bodyRows)
 	a.renderDetailRowListAligned(c, s, item, scrollKey, scroll, rows, true)
@@ -466,10 +522,6 @@ func detailWrapAligned(c *ui.Context, center bool, padTop, padBot float32, fn fu
 		inner = ui.Column(c).FillWidth().MaxWidth(readerMaxW).Children(fn)
 	})
 	return inner
-}
-
-func (a *App) renderDetailRow(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options) {
-	a.renderDetailRowAligned(c, s, i, r, mdOpts, false)
 }
 
 func (a *App) renderDetailRowAligned(c *ui.Context, s *pane, i Item, r detailRow, mdOpts *markdown.Options, center bool) {

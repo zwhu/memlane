@@ -1039,3 +1039,79 @@ drainedQueued:
 	drainReading(t, updates, func() bool { return s.Selected == nil || !s.Selected.SubagentsLoading })
 	requiref(t, !(s.Selected != nil || len(s.Items) != 1 || s.Items[0].ReadingState != "unavailable" || len(s.Items[0].Subagents) != 0 || s.Items[0].SubagentsHasMore || s.Items[0].SubagentsNextCursor != "" || s.Items[0].SubagentTotalCount != 0), "loadMoreSubagents 401 must clear Selected and scrub item Subagents, got sel=%v item=%+v", s.Selected, s.Items[0])
 }
+
+func TestUnavailableReadingItemScrubsDocReadsL3AndExtraSessionTabKeys(t *testing.T) {
+	a := projectUIFixture()
+	p := a.Config.Projects[0]
+	sess := Session{ID: "sess-revoked-l3", Dataset: p.Dataset, User: "u1", Agent: "codex", ArchiveBacked: true}
+	sessItem := Item{
+		ID: sess.ID, Dataset: p.Dataset, Kind: "会话", Title: "待撤权会话",
+		Session: &sess, ReadingState: "ready",
+		Detail: &SessionDetail{Session: sess, Count: 1, QAs: []QA{{ID: "q1", Question: "Q", Answer: "A"}}},
+	}
+	page := &SessionHistoryPage{Paging: true, Limit: 20, SessionDetail: *sessItem.Detail}
+
+	// Verify readingItemKeyMatches covers /recalls and /doc-reads list keys.
+	for _, suffix := range []string{"", "/tools", "/subagents", "/recalls", "/doc-reads"} {
+		k := sessItem.Key() + suffix
+		if !readingItemKeyMatches(k, sessItem) {
+			t.Fatalf("readingItemKeyMatches(%q) = false, want true", k)
+		}
+	}
+
+	// Populate both raw-records pane and docReads L3Pane with the target session + extra tabs + copied prompt state.
+	rawPane := a.paneFor("知识:0:原始记录")
+	rawPane.Selected = &sessItem
+	rawPane.SourcePage = page
+	setSessionExtraTab(rawPane, sessItem, sessionTabRecalls)
+	rawPane.SessionReadDelayArmed = true
+	rawPane.SessionReadStartedAt = time.Now()
+	rawPane.DetailLists = map[string]*ui.ListState{
+		sessItem.Key() + "/recalls":   {},
+		sessItem.Key() + "/doc-reads": {},
+	}
+
+	st := a.docReadsStateFor(p)
+	st.Level = 3
+	st.SelectedPath = "AGENTS.md"
+	st.SelectedSession = &api.ProjectDocReadSessionItem{SessionID: sess.ID, DatasetID: p.Dataset, UserID: sess.User, AgentID: sess.Agent}
+	st.L3Pane.Selected = &sessItem
+	st.L3Pane.SourcePage = page
+	st.L3Pane.HighlightReadPath = "AGENTS.md"
+	setSessionExtraTab(&st.L3Pane, sessItem, sessionTabDocReads)
+	st.L3Pane.DetailLists = map[string]*ui.ListState{
+		sessItem.Key():                {},
+		sessItem.Key() + "/doc-reads": {},
+	}
+	st.PromptCopiedKey = "L3:AGENTS.md:" + sessItem.Key()
+	st.PromptCopiedAt = time.Now()
+	seqBefore := st.L3Seq
+
+	a.unavailableReadingItem(sessItem)
+
+	if rawPane.Selected != nil || rawPane.SourcePage != nil || rawPane.SessionTab != "" || rawPane.SessionTabKey != "" ||
+		rawPane.SessionReadDelayArmed || !rawPane.SessionReadStartedAt.IsZero() || len(rawPane.DetailLists) != 0 {
+		t.Fatalf("rawPane retained revoked session tab/list state: sel=%v page=%v tab=%q key=%q lists=%d",
+			rawPane.Selected, rawPane.SourcePage, rawPane.SessionTab, rawPane.SessionTabKey, len(rawPane.DetailLists))
+	}
+	if st.L3Pane.Selected != nil || st.L3Pane.SourcePage != nil || st.L3Pane.HighlightReadPath != "" ||
+		st.L3Pane.SessionTab != "" || st.L3Pane.SessionTabKey != "" || len(st.L3Pane.DetailLists) != 0 {
+		t.Fatalf("L3Pane retained revoked session content or tab state: sel=%v page=%v hl=%q tab=%q lists=%d",
+			st.L3Pane.Selected, st.L3Pane.SourcePage, st.L3Pane.HighlightReadPath, st.L3Pane.SessionTab, len(st.L3Pane.DetailLists))
+	}
+	if st.L3Pane.Error != "内容已失效或无权读取，请刷新" || st.PromptCopiedKey != "" || !st.PromptCopiedAt.IsZero() || st.L3Seq <= seqBefore {
+		t.Fatalf("L3 revocation did not set error / clear PromptCopiedKey / bump L3Seq: err=%q copiedKey=%q seq=%d->%d",
+			st.L3Pane.Error, st.PromptCopiedKey, seqBefore, st.L3Seq)
+	}
+
+	// Also verify invalidateReadingPane clears SessionTab, SessionTabKey, SessionReadStartedAt, and SessionReadDelayArmed.
+	rawPane.Selected = &sessItem
+	setSessionExtraTab(rawPane, sessItem, sessionTabDocReads)
+	rawPane.SessionReadDelayArmed = true
+	rawPane.SessionReadStartedAt = time.Now()
+	invalidateReadingPane(rawPane, p.Dataset)
+	if rawPane.SessionTab != "" || rawPane.SessionTabKey != "" || rawPane.SessionReadDelayArmed || !rawPane.SessionReadStartedAt.IsZero() {
+		t.Fatalf("invalidateReadingPane left stale session tab/timer fields: tab=%q key=%q armed=%v started=%v",
+			rawPane.SessionTab, rawPane.SessionTabKey, rawPane.SessionReadDelayArmed, rawPane.SessionReadStartedAt)
+	}
+}

@@ -16,11 +16,11 @@ type projectReadingState struct {
 	Copied                              string
 	CopyUntil                           time.Time
 	InfoScroll                          ui.ScrollState
-	DeleteTarget     *Item
-	DeleteBusy       bool
-	DeleteError      string
-	ArchiveCleanup   string
-	DeleteGeneration uint64
+	DeleteTarget                        *Item
+	DeleteBusy                          bool
+	DeleteError                         string
+	ArchiveCleanup                      string
+	DeleteGeneration                    uint64
 }
 
 type readingLocation struct {
@@ -40,6 +40,7 @@ type readingLocation struct {
 	SessionRawNextCursor                                   string
 	SessionMore                                            bool
 	SessionLoaded                                          bool
+	SessionTab, SessionTabKey                              string
 }
 
 func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
@@ -53,6 +54,8 @@ func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
 		loc.SessionHistory = slices.Clone(s.History)
 		loc.SessionPage = s.SourcePage
 		loc.SessionReturn = s.SourceReturn
+		loc.SessionTab = s.SessionTab
+		loc.SessionTabKey = s.SessionTabKey
 		if s.SubagentParent != nil {
 			parentCopy := *s.SubagentParent
 			loc.SessionSubagentParent = &parentCopy
@@ -140,6 +143,8 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 		}
 		s.RawRecall = nil
 		s.Reading, s.SessionTools, s.SessionSubagents, s.Error = false, false, false, ""
+		s.SessionTab, s.SessionTabKey = v.SessionTab, v.SessionTabKey
+		s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
 		if s.SubagentParent == nil && !containsReadingItem(s.Items, itemCopy.Key()) {
 			s.Items = append([]Item{itemCopy}, s.Items...)
 		} else if s.SubagentParent != nil && !containsReadingItem(s.Items, s.SubagentParent.Key()) {

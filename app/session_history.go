@@ -75,7 +75,7 @@ func sessionHasSubagentsTab(s *pane, item Item) bool {
 }
 
 func activeSessionTab(s *pane, item Item) string {
-	if s == nil || item.Session == nil {
+	if s == nil || (item.Session == nil && item.Detail == nil) {
 		return sessionTabQA
 	}
 	if s.SessionSubagents && sessionHasSubagentsTab(s, item) {
@@ -115,49 +115,51 @@ func sessionPageBody(d SessionDetail) string {
 }
 
 func sessionCopyBody(s *pane, item Item) string {
-	if s != nil {
-		if s.SessionSubagents && len(item.Subagents) > 0 {
+	page := sessionHistoryFor(s, item)
+	switch activeSessionTab(s, item) {
+	case sessionTabSubagents:
+		if len(item.Subagents) > 0 {
 			var body strings.Builder
 			for _, child := range item.Subagents {
 				fmt.Fprintf(&body, "- [%s] %s (%s) `%s`\n", subagentBadgeLabel(child.Session), projectDisplayTitle(child), child.SessionSummary, child.ID)
 			}
 			return body.String()
 		}
-		page := sessionHistoryFor(s, item)
-		if s.SessionTools && page != nil && item.Detail != nil {
+	case sessionTabTools:
+		if page != nil && item.Detail != nil {
 			body, _ := json.MarshalIndent(item.Detail.Traces, "", "  ")
 			return string(body)
 		}
-		if page != nil && s.SessionTabKey == item.Key() {
-			switch s.SessionTab {
-			case sessionTabRecalls:
-				var body strings.Builder
-				for _, h := range page.SessionRecalls {
-					title := sessionRecallHitTitle(h)
-					if h.LifecycleState == "superseded" {
-						fmt.Fprintf(&body, "- %s（已入遗忘盒子）\n", title)
-					} else {
-						fmt.Fprintf(&body, "- %s\n", title)
-					}
+	case sessionTabRecalls:
+		if page != nil {
+			var body strings.Builder
+			for _, h := range page.SessionRecalls {
+				title := sessionRecallHitTitle(h)
+				if h.LifecycleState == "superseded" {
+					fmt.Fprintf(&body, "- %s（已入遗忘盒子）\n", title)
+				} else {
+					fmt.Fprintf(&body, "- %s\n", title)
 				}
-				return body.String()
-			case sessionTabDocReads:
-				directPaths, subOnlyPaths := aggregateSessionReadPaths(page.QAs)
-				var body strings.Builder
-				for _, p := range directPaths {
+			}
+			return body.String()
+		}
+	case sessionTabDocReads:
+		if page != nil {
+			directPaths, subOnlyPaths := aggregateSessionReadPaths(page.QAs)
+			var body strings.Builder
+			for _, p := range directPaths {
+				fmt.Fprintf(&body, "- %s\n", p)
+			}
+			if len(subOnlyPaths) > 0 {
+				if body.Len() > 0 {
+					body.WriteByte('\n')
+				}
+				body.WriteString("## 子会话读取\n\n")
+				for _, p := range subOnlyPaths {
 					fmt.Fprintf(&body, "- %s\n", p)
 				}
-				if len(subOnlyPaths) > 0 {
-					if body.Len() > 0 {
-						body.WriteByte('\n')
-					}
-					body.WriteString("## 子会话读取\n\n")
-					for _, p := range subOnlyPaths {
-						fmt.Fprintf(&body, "- %s\n", p)
-					}
-				}
-				return body.String()
 			}
+			return body.String()
 		}
 	}
 	return itemPresentation(item).VisibleBody
@@ -819,7 +821,7 @@ func (a *App) renderSessionFileRow(c *ui.Context, key, dataset, filePath, highli
 	pathCopy := filePath
 	isDoc := isProjectDocReadPath(pathCopy)
 	name, dir := docIdentityNameAndDir(pathCopy)
-	highlighted := highlightPath != "" && strings.EqualFold(strings.TrimSpace(pathCopy), strings.TrimSpace(highlightPath))
+	highlighted := sameNormalizedDocReadPath(pathCopy, highlightPath)
 	tip := "复制路径"
 	if isDoc {
 		tip = "在「文档读取」中查看"
@@ -951,6 +953,9 @@ func (a *App) sessionHistoryControls(c *ui.Context, s *pane, item Item) bool {
 			kitui.Segmented(c, &tok.Tokens, "session-content-type", "会话内容类型", &selected, labels, func() {
 				if s == nil || selected < 0 || selected >= len(tabDefs) {
 					return
+				}
+				if s.RevealItem == "__highlight_read__" || s.RevealItem == "__source_anchor__" {
+					s.RevealItem = ""
 				}
 				switch chosen := tabDefs[selected].kind; chosen {
 				case sessionTabTools:

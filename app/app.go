@@ -63,6 +63,7 @@ type pane struct {
 	SessionTab                     string
 	SessionTabKey                  string
 	SessionReadStartedAt           time.Time
+	SessionReadDelayArmed          bool
 	SubagentParent                 *Item
 	SubagentParentPage             *SessionHistoryPage
 	SessionLoadMaxY                float32

@@ -1049,3 +1049,162 @@ func TestSessionTabsGlobalScrollAlignmentAndFlickerFreeSwitch(t *testing.T) {
 			bannerTop, bottomGap, subBackRect, metaBarRect)
 	}
 }
+
+func TestSessionDelayedSkeletonWakeupDocReadHighlightAndHeaderCopyGuard(t *testing.T) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	a := projectUIFixture()
+	a.kind = "原始记录"
+	s := a.state()
+
+	// 1. P1-1 (R1-A2 + R1-B1): <120ms skeleton suppression schedules single c.After wakeup and settles to 0% CPU at >=120ms.
+	slowSess := Session{ID: "codex_slow-read", Dataset: "ds", User: "owner", Updated: now}
+	slowStub := Item{
+		ID: slowSess.ID, Dataset: "ds", Kind: "会话", Title: "慢速读取测试",
+		SessionSummary: "已保存 3 轮问答", Date: now, Session: &slowSess,
+	}
+	s.Loaded = true
+	s.Items = []Item{slowStub}
+	s.Selected = &slowStub
+	s.SourcePage = nil
+	s.Reading = true
+	s.SessionReadDelayArmed = true
+	s.SessionReadStartedAt = time.Time{}
+
+	var capturedRows []detailRow
+	renders := 0
+	ttSlow := ui.NewTester(func(c *ui.Context) {
+		c.DisableAnimations()
+		renders++
+		capturedRows = buildSessionDetailRowsAt(c, a, s, slowStub, false)
+		a.renderGlobalSessionDetail(c, s, "Memlane", slowStub, nil)
+	}, 980, 600)
+	if len(capturedRows) != 0 {
+		t.Fatalf("frame 1 (<120ms) must suppress loading skeleton, got rows=%+v", capturedRows)
+	}
+	rendersAfterInit := renders
+	// Advance 60ms (<120ms) WITHOUT calling Frame(): c.After(120ms) must not have fired yet.
+	ttSlow.Advance(60 * time.Millisecond)
+	if len(capturedRows) != 0 || renders != rendersAfterInit {
+		t.Fatalf("at 60ms (<120ms) expected 0 rows and no premature wakeup, got rows=%d renders=%d->%d", len(capturedRows), rendersAfterInit, renders)
+	}
+	// Advance another 70ms (130ms >= 120ms) WITHOUT calling Frame(): c.After(120ms) fires automatically!
+	ttSlow.Advance(70 * time.Millisecond)
+	if len(capturedRows) != 1 || capturedRows[0].kind != detailRowLoadingSkeleton {
+		t.Fatalf("at 130ms (>=120ms) expected c.After wakeup to render loading skeleton row, got %+v", capturedRows)
+	}
+	// Advance 5 full seconds WITHOUT calling Frame(): 0 additional view rebuilds proves c.After stopped scheduling.
+	rendersAtSkeleton := renders
+	ttSlow.Advance(5 * time.Second)
+	if renders != rendersAtSkeleton {
+		t.Fatalf("after 120ms skeleton threshold, c.After must stop scheduling rebuilds: renders=%d->%d",
+			rendersAtSkeleton, renders)
+	}
+	// Under ReduceMotion (and once reading completes), zero paint/animation frames remain pending (0% idle CPU).
+	ttSlow.SetPreferences(ui.Preferences{ReduceMotion: true})
+	ttSlow.Frame()
+	if ttSlow.FramePending() {
+		t.Fatalf("expected 0 pending frames under ReduceMotion, got FramePending=true")
+	}
+
+	// 2. P1-2 (R1-A3): detailRowDocReadFile sets highlightRead, scrolls to off-screen target on Doc Reads tab,
+	//    and clears RevealItem on miss or manual tab switch so switching tabs never hijacks scroll.
+	var manyDocs []string
+	for idx := range 35 {
+		manyDocs = append(manyDocs, fmt.Sprintf("docs/module-%02d/README.md", idx))
+	}
+	targetDoc := "docs/module-32/README.md"
+	docPage := SessionHistoryPage{
+		Paging: true,
+		Limit:  20,
+		SessionDetail: SessionDetail{
+			Session: slowSess,
+			Label:   "长文件列表定位验证",
+			Count:   1,
+			QAs: []QA{{
+				ID:                "q-many",
+				Question:          "扫描所有模块说明",
+				Answer:            "已完成扫描",
+				SubagentReadPaths: manyDocs,
+			}},
+		},
+	}
+	docItem, docPagePtr := sessionItemFromHistoryPage(Item{Kind: "会话"}, docPage)
+	s.Reading, s.SessionReadDelayArmed, s.SessionReadStartedAt = false, false, time.Time{}
+	s.Selected, s.SourcePage = &docItem, docPagePtr
+	s.HighlightReadPath = "./" + strings.ToUpper(targetDoc)
+	setSessionExtraTab(s, docItem, sessionTabDocReads)
+	s.RevealItem = "__highlight_read__"
+
+	docRows := buildSessionDetailRows(a, s, docItem, true)
+	matchedDocRow := false
+	for _, r := range docRows {
+		if r.kind == detailRowDocReadFile && r.filePath == targetDoc && r.highlightRead {
+			matchedDocRow = true
+		}
+	}
+	if !matchedDocRow {
+		t.Fatalf("expected detailRowDocReadFile for %q to set highlightRead=true", targetDoc)
+	}
+
+	ttDoc := ui.NewTester(a.View, 1200, 520)
+	ttDoc.Frame()
+	ttDoc.Frame()
+	if s.RevealItem != "" {
+		t.Fatalf("RevealItem should be cleared after revealing highlighted doc-read row, got %q", s.RevealItem)
+	}
+	docScroll := s.DetailScroll[sessionDetailScrollKey(s, docItem)]
+	if docScroll == nil || docScroll.Y <= 0 {
+		t.Fatalf("expected VirtualizedList to scroll down to off-screen highlighted file row, got scroll=%+v", docScroll)
+	}
+
+	// Unmatched __highlight_read__ must clear RevealItem immediately instead of lingering for later tab switches.
+	s.HighlightReadPath = "docs/not-in-page.md"
+	s.RevealItem = "__highlight_read__"
+	ttDoc.Frame()
+	if s.RevealItem != "" {
+		t.Fatalf("unmatched __highlight_read__ lingered in RevealItem=%q", s.RevealItem)
+	}
+
+	// Manual tab switch in sessionHistoryControls also clears any pending reveal sentinel.
+	docScroll.Y = 0
+	ttDoc.Frame()
+	s.RevealItem = "__highlight_read__"
+	clickProjectUI(t, ttDoc, "问答")
+	if s.RevealItem != "" {
+		t.Fatalf("manual tab switch did not clear RevealItem=%q", s.RevealItem)
+	}
+
+	// 3. P1-3 (R1-A4): Header "复制内容" button must stay disabled when sessionHistoryMissing or Document preview-only.
+	unavail := false
+	missingPage := SessionHistoryPage{
+		Paging: true,
+		Limit:  20,
+		SessionDetail: SessionDetail{
+			Session:          slowSess,
+			HistoryAvailable: &unavail,
+		},
+	}
+	missingItem, missingPagePtr := sessionItemFromHistoryPage(Item{Kind: "会话"}, missingPage)
+	s.Selected, s.SourcePage = &missingItem, missingPagePtr
+	if canCopyProjectDetailItem(missingItem) {
+		t.Fatalf("canCopyProjectDetailItem must be false when sessionHistoryMissing is true")
+	}
+	previewOnlyDoc := Item{
+		ID: "doc-preview", Dataset: "ds", Kind: "知识", Preview: "only summary preview",
+		BodyLoaded: false, Document: &Document{ID: "doc-preview", Dataset: "ds", Name: "预览记忆"},
+	}
+	if canCopyProjectDetailItem(previewOnlyDoc) {
+		t.Fatalf("canCopyProjectDetailItem must be false for unloaded Document with only Preview")
+	}
+
+	// 4. P2: captureSessionRecallOrigin + restoreReadingLocation preserves SessionTab across same-pane raw_qa jump.
+	s.Selected, s.SourcePage = &docItem, docPagePtr
+	setSessionExtraTab(s, docItem, sessionTabRecalls)
+	origin := a.captureSessionRecallOrigin(s)
+	resetSessionTabs(s)
+	a.searchOrigin = origin
+	a.returnFromSessionRecall()
+	if activeSessionTab(a.state(), docItem) != sessionTabRecalls {
+		t.Fatalf("returnFromSessionRecall did not restore Recall tab: got %q", activeSessionTab(a.state(), docItem))
+	}
+}

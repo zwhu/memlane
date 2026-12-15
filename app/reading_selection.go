@@ -46,9 +46,9 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	fence := a.captureReadFence(s, i.Key())
 	s.Reading = true
 	if i.Session != nil && !keepSessionTab {
-		s.SessionReadStartedAt = time.Now()
+		s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, true
 	} else if i.Session == nil {
-		s.SessionReadStartedAt = time.Time{}
+		s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
 	}
 	if !sameSelected || keyForReading("", *s.Selected, a.readingGeneration(s)) != keyForReading("", i, a.readingGeneration(s)) {
 		s.Selected = &i
@@ -56,7 +56,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 	update := a.Update
 	if update == nil {
 		cancel()
-		s.Reading, s.SessionReadStartedAt = false, time.Time{}
+		s.Reading, s.SessionReadStartedAt, s.SessionReadDelayArmed = false, time.Time{}, false
 		return
 	}
 	client := a.Client
@@ -86,7 +86,7 @@ func (a *App) selectReadingItem(s *pane, i Item, human bool) {
 			if !fence.valid(a, s) {
 				return
 			}
-			s.Reading, s.SessionReadStartedAt = false, time.Time{}
+			s.Reading, s.SessionReadStartedAt, s.SessionReadDelayArmed = false, time.Time{}, false
 			recalledSession := sessionMatchesRawRecall(s.RawRecall, &i)
 			if err != nil {
 				if recalledSession {
@@ -219,7 +219,8 @@ func (a *App) source(s *pane) {
 			}
 			s.History = append(s.History, original)
 			s.Selected, s.SubagentParent, s.SubagentParentPage = &i, nil, nil
-			s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey, s.SessionReadStartedAt = sessionPage, subagentDefaultTools(i, sessionPage), false, "", "", time.Time{}
+			s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = sessionPage, subagentDefaultTools(i, sessionPage), false, "", ""
+			s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
 			if len(sourceEntryIDSet(original)) > 0 {
 				s.RevealItem = "__source_anchor__"
 			}

@@ -36,6 +36,11 @@ func projectDisplayTitle(i Item) string {
 	return itemPresentation(i).DisplayTitle
 }
 
+func canCopyProjectDetailItem(i Item) bool {
+	_, ok := CopyBody(i.Body, !sessionHistoryMissing(i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
+	return ok
+}
+
 func projectGlobalScrollBody(c *ui.Context, key string, scroll *ui.ScrollState, hasBanner bool, content func()) {
 	topPad := sp6
 	if hasBanner {
@@ -109,7 +114,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 						bodyRows = append(bodyRows, detailRow{kind: detailRowTail, key: "tail:" + key})
 					}
 				} else {
-					bodyRows = buildSessionDetailRows(a, s, *i, paged)
+					bodyRows = buildSessionDetailRowsAt(c, a, s, *i, paged)
 				}
 				a.renderDetailRowList(c, s, *i, scrollKey, scroll, prependHeaderRow(key, hasBanner, renderHeader, bodyRows))
 			case bodyLoading:
@@ -140,7 +145,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 				}
 			}
 		})
-		_, canCopy := CopyBody(i.Body, !sessionHistoryMissing(*i) && (i.BodyLoaded || i.Detail != nil || (i.Document == nil && i.Preview != "")), i.ReadingState == "unavailable")
+		canCopy := canCopyProjectDetailItem(*i)
 		leftText := ""
 		if i.Kind != "知识" {
 			leftText = "只读"
@@ -149,7 +154,7 @@ func (a *App) projectDetail(c *ui.Context, s *pane) {
 			}
 		}
 		a.renderDetailCopyFooter(c, "项目阅读栏", leftText, canCopy, false, func() {
-			if s.Selected != nil && s.Selected.Key() == i.Key() && s.Selected.ReadingState != "unavailable" {
+			if s.Selected != nil && s.Selected.Key() == i.Key() && canCopyProjectDetailItem(*s.Selected) {
 				c.WriteClipboard(sessionCopyBody(s, *s.Selected))
 				a.copyFeedback("正文")
 			}
@@ -291,6 +296,7 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 				status += " · " + p.Name
 			}
 			status += " · " + displayDate(i.Date)
+			canCopy := canCopyProjectDetailItem(*i)
 			row := ui.Row(c).MinWidth(0).AlignItems(ui.Center).Gap(sp1)
 			row.Children(func() {
 				homeText(c, status, homeBody).SingleLine()
@@ -299,7 +305,12 @@ func (a *App) projectDetailHeader(c *ui.Context, s *pane, i *Item, paged bool) {
 						v4NeutralChip(c, label, "记录类型："+label)
 					}
 				}
-				hoverCopyAction(c, row, "复制内容", func() { c.WriteClipboard(sessionCopyBody(s, *i)); a.copyFeedback("内容") }).Disabled(!(i.BodyLoaded || i.Detail != nil || i.Preview != ""))
+				hoverCopyAction(c, row, "复制内容", func() {
+					if canCopyProjectDetailItem(*i) {
+						c.WriteClipboard(sessionCopyBody(s, *i))
+						a.copyFeedback("内容")
+					}
+				}).Disabled(!canCopy)
 			})
 			knowledgeRecallLabel(c, *i)
 			knowledgeBasisTag(c, *i)

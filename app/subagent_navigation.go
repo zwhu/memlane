@@ -29,12 +29,12 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 	control, hasControl := a.accessClient()
 	if !hasControl && client.Config.ServiceURL == "" && child.Detail != nil {
 		result, sessionPage := sessionItemFromHistoryPage(child, SessionHistoryPage{SessionDetail: *child.Detail, Paging: true, Limit: 20, ParentLabel: child.ParentTitle})
-		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.SessionReadStartedAt, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, time.Time{}, ""
+		s.Selected, s.SourcePage, s.SessionTools, s.Reading, s.SessionReadStartedAt, s.SessionReadDelayArmed, s.Error = &result, sessionPage, subagentDefaultTools(result, sessionPage), false, time.Time{}, false, ""
 		return
 	}
 	ctx, cancel, _, _, _ := a.beginPaneRead(s, 45*time.Second)
 	fence := a.captureReadFence(s, child.Key())
-	s.Reading, s.SessionReadStartedAt, s.Error, s.Selected = true, time.Now(), "", &child
+	s.Reading, s.SessionReadStartedAt, s.SessionReadDelayArmed, s.Error, s.Selected = true, time.Time{}, true, "", &child
 	go func() {
 		defer cancel()
 		result, sessionPage, err := fetchSessionHistoryPage(ctx, control, hasControl, client, child)
@@ -42,7 +42,7 @@ func (a *App) openSubagentSession(s *pane, parent, child Item) {
 			if !fence.valid(a, s) {
 				return
 			}
-			s.Reading, s.SessionReadStartedAt = false, time.Time{}
+			s.Reading, s.SessionReadStartedAt, s.SessionReadDelayArmed = false, time.Time{}, false
 			if err != nil {
 				s.Error = err.Error()
 				a.handleReadingFailure(child, err)
@@ -64,7 +64,7 @@ func (a *App) returnToParentSession(s *pane) {
 		parent, page := *s.SubagentParent, s.SubagentParentPage
 		s.SubagentParent, s.SubagentParentPage = nil, nil
 		s.Selected, s.SourcePage, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = &parent, page, false, len(parent.Subagents) > 0, "", ""
-		s.SessionLoadMaxY, s.SessionReadStartedAt, s.Error, s.Reading = 0, time.Time{}, "", false
+		s.SessionLoadMaxY, s.SessionReadStartedAt, s.SessionReadDelayArmed, s.Error, s.Reading = 0, time.Time{}, false, "", false
 		return
 	}
 	if s.Selected == nil || s.Selected.Session == nil || s.Selected.Session.ParentSessionID == "" {

@@ -3,6 +3,7 @@ package app
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/zwhu/memlane/app/api"
 )
@@ -150,6 +151,8 @@ func scrubPaneState(s *pane, matchKey, matchListKey func(string) bool, matchItem
 	if s.Selected != nil && matchItem(*s.Selected) {
 		s.Selected = nil
 		s.HighlightReadPath = ""
+		s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = false, false, "", ""
+		s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
 		return true
 	}
 	return false
@@ -159,11 +162,13 @@ func invalidateReadingPane(s *pane, dataset string) {
 	cancelPaneLoad(s)
 	cancelPaneRead(s)
 	s.Loading, s.Locating, s.Reading, s.ReadingSource = false, false, false, false
+	s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
 	s.Knowledge.Appending, s.Knowledge.Prepending, s.RawAppending, s.ForgottenAppending = false, false, false, false
 	if paneMatchesDataset(s, dataset) {
 		s.request++
 		s.RawRecall, s.RawNextCursor, s.ForgottenNextCursor, s.ForgottenMeta = nil, "", "", nil
 		s.HighlightReadPath = ""
+		s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = false, false, "", ""
 		s.Knowledge.NextCursor, s.Knowledge.PrevCursor, s.Knowledge.HasPrev = "", "", false
 		resetCommonPagination(s)
 	}
@@ -206,11 +211,17 @@ func clearItemsIf(rows []Item, match func(Item) bool) {
 }
 
 func (a *App) allReadingPanes() []*pane {
-	seen, out := make(map[*pane]bool, len(a.panes)), make([]*pane, 0, len(a.panes))
+	seen, out := make(map[*pane]bool, len(a.panes)+len(a.docReads)), make([]*pane, 0, len(a.panes)+len(a.docReads))
 	for _, s := range a.panes {
 		if s != nil && !seen[s] {
 			seen[s] = true
 			out = append(out, s)
+		}
+	}
+	for _, st := range a.docReads {
+		if st != nil && !seen[&st.L3Pane] {
+			seen[&st.L3Pane] = true
+			out = append(out, &st.L3Pane)
 		}
 	}
 	return out
@@ -237,7 +248,8 @@ func sameReadingItem(a, b Item) bool {
 func readingItemKeyMatches(key string, item Item) bool {
 	_, suffix, ok := strings.Cut(key, "/")
 	_, id, _ := strings.Cut(item.Key(), "/")
-	return ok && datasetKeyMatches(key, item.Dataset) && (suffix == id || suffix == id+"/tools" || suffix == id+"/subagents")
+	return ok && datasetKeyMatches(key, item.Dataset) &&
+		(suffix == id || suffix == id+"/tools" || suffix == id+"/subagents" || suffix == id+"/recalls" || suffix == id+"/doc-reads")
 }
 
 func (a *App) unavailableReadingItem(i Item) {
@@ -260,6 +272,12 @@ func (a *App) unavailableReadingItem(i Item) {
 			a.readingRevisions[key]++
 		}
 	}
+	docReadL3ByPane := make(map[*pane]*projectDocReadsState, len(a.docReads))
+	for _, st := range a.docReads {
+		if st != nil {
+			docReadL3ByPane[&st.L3Pane] = st
+		}
+	}
 	spellings, matchKey := map[string]bool{i.Dataset: true}, func(k string) bool { return readingItemKeyMatches(k, i) }
 	matchItem, matchPage := func(it Item) bool { return sameReadingItem(it, i) }, func(p *SessionHistoryPage) bool { return p.ID == i.ID && api.SameDataset(p.Dataset, i.Dataset) }
 	for _, s := range a.allReadingPanes() {
@@ -276,10 +294,33 @@ func (a *App) unavailableReadingItem(i Item) {
 			spellings[ds] = true
 			return true
 		}, matchItem, matchPage) {
-			s.Reading, s.SessionSubagents = false, false
+			cancelPaneRead(s)
+			s.readRequest++
+			s.Reading, s.SessionTools, s.SessionSubagents, s.SessionTab, s.SessionTabKey = false, false, false, "", ""
+			s.SessionReadStartedAt, s.SessionReadDelayArmed = time.Time{}, false
+			if st := docReadL3ByPane[s]; st != nil {
+				st.L3Loading = false
+				st.L3Seq++
+				st.L3Pane.Error = "内容已失效或无权读取，请刷新"
+				st.PromptCopiedKey, st.PromptCopiedAt = "", time.Time{}
+			}
 		}
 		s.History, _ = spliceDeletedItem(s.History, i)
 		clearItemsIf(s.RawCatalog, matchItem)
+	}
+	for _, st := range a.docReads {
+		if st == nil || st.SelectedSession == nil {
+			continue
+		}
+		sessDS := orDefault(st.SelectedSession.DatasetID, st.DatasetID)
+		if st.SelectedSession.SessionID == i.ID && api.SameDataset(sessDS, i.Dataset) && st.L3Pane.Selected == nil {
+			cancelPaneRead(&st.L3Pane)
+			st.L3Pane.readRequest++
+			st.L3Loading = false
+			st.L3Seq++
+			st.L3Pane.Error = "内容已失效或无权读取，请刷新"
+			st.PromptCopiedKey, st.PromptCopiedAt = "", time.Time{}
+		}
 	}
 	for ds := range spellings {
 		a.detailChunks.InvalidateObject(ds, i.ID)
