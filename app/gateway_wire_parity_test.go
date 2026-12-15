@@ -5741,7 +5741,7 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		t.Fatalf("return from common memory failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
 	}
 
-	// Round-trip 4: raw_qa hit -> opens previous session (not UnavailableOnly) -> return restores original session.
+	// Round-trip 4: raw_qa hit -> opens previous session (not UnavailableOnly), banner shows "返回会话" (never "返回搜索") -> return restores original session.
 	tt.Frame()
 	clickProjectUI(t, tt, "历史问答片段")
 	rawPane := a.state()
@@ -5752,6 +5752,13 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 		t.Fatalf("clicking raw_qa hit failed to open target session %q: rawRecall=%+v sel=%+v", prevSessID, rawPane.RawRecall, rawPane.Selected)
 	}
 	tt.Frame()
+	if tt.HasText("搜索命中 · 原始问答") || tt.HasText("返回搜索") {
+		t.Fatalf("raw_qa banner from session recall must not show search text: %v", tt.Texts())
+	}
+	if !tt.HasText("本次召回 · 1 条原始问答") {
+		t.Fatalf("raw_qa banner missing session recall title: %v", tt.Texts())
+	}
+	// Click the banner's "返回会话" button (FindAll returns toolbar + banner buttons; click the last one which is in the banner).
 	clickProjectUI(t, tt, "返回会话")
 	if a.page != "知识" || a.kind != "原始记录" || a.searchUI.Open || a.state().Selected == nil || a.state().Selected.ID != sessionID {
 		t.Fatalf("return from raw_qa session failed: page=%q kind=%q searchOpen=%v sel=%+v", a.page, a.kind, a.searchUI.Open, a.state().Selected)
@@ -5762,5 +5769,81 @@ func TestGatewayWireParityStep1RecallAdoptionAndSessionRecalls(t *testing.T) {
 	a.openSessionRecallHit(a.state(), byDoc["mem-deleted"])
 	if a.page != "知识" || a.kind != "原始记录" || a.state().Selected == nil || a.state().Selected.ID != sessionID {
 		t.Fatalf("clicking deleted recall hit should be a no-op: page=%q kind=%q sel=%+v", a.page, a.kind, a.state().Selected)
+	}
+
+	// Round-trip 5 & 6: off-page (>30 sessions) and subagent (is_top_level=0) source sessions survive return + async drain without being cleared.
+	for idx := range 32 {
+		sid := fmt.Sprintf("sess-newer-%02d", idx)
+		_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+			Receipt: domain.CaptureReceipt{
+				CaptureKey: "qa-" + sid, UserID: userID, DatasetID: datasetID, SessionID: sid,
+				MessageID: "qa-" + sid, PayloadSHA256: "qa-" + sid, EntryType: "capture_qa", Status: "pending",
+			},
+			Inbox: domain.CaptureInboxItem{
+				ID: "qa-" + sid, ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+				SessionID: sid, MessageID: "qa-" + sid, CaptureKey: "qa-" + sid, Kind: "capture_qa",
+				PayloadJSON: fmt.Sprintf(`{"question":"较新会话 %02d","answer":"回答"}`, idx),
+			},
+			Archive: &domain.CaptureArchiveInput{
+				EventAt: domain.FormatUTCNS(now.Add(time.Duration(idx+1) * time.Minute)), Title: fmt.Sprintf("较新会话 %02d", idx), DeliveryPurpose: "qa",
+			},
+		})
+		check(err)
+	}
+	const subSessID = "sess-step1-sub"
+	_, err = store.ReserveAndEnqueueCapture(ctx, domain.EnqueueCaptureInput{
+		Receipt: domain.CaptureReceipt{
+			CaptureKey: "qa-sub-1", UserID: userID, DatasetID: datasetID, SessionID: subSessID,
+			MessageID: "qa-sub-1", PayloadSHA256: "qa-sub-1", EntryType: "capture_qa", Status: "pending",
+		},
+		Inbox: domain.CaptureInboxItem{
+			ID: "qa-sub-1", ProjectID: projectID, DatasetID: datasetID, AgentID: agentID,
+			SessionID: subSessID, MessageID: "qa-sub-1", CaptureKey: "qa-sub-1", Kind: "capture_qa",
+			PayloadJSON: `{"question":"子会话任务","answer":"子会话完成"}`,
+		},
+		Archive: &domain.CaptureArchiveInput{
+			EventAt: domain.FormatUTCNS(now.Add(-2 * time.Minute)), Title: "子会话任务", DeliveryPurpose: "qa",
+			ParentSessionID: sessionID, SubagentRole: "verifier",
+		},
+	})
+	check(err)
+
+	// 5. Off-page top-level session (sessionID is now >32 items behind newest) -> jump to memory -> return -> drain async load.
+	rawPane = a.state()
+	a.openSessionRecallHit(rawPane, byDoc["mem-anchored"])
+	a.returnFromSessionRecall()
+	// Also verify defensive preservation if a list reload runs right after return.
+	a.load(a.state())
+	drainReading(t, updates, func() bool { return !a.state().Loading && !a.state().Reading })
+	if a.state().Selected == nil || a.state().Selected.ID != sessionID || a.state().SourcePage == nil || a.state().Error != "" || a.searchUI.Open {
+		t.Fatalf("off-page source session lost after return+reload: sel=%+v page=%v err=%q searchOpen=%v",
+			a.state().Selected, a.state().SourcePage != nil, a.state().Error, a.searchUI.Open)
+	}
+
+	// 6. Subagent session (is_top_level=0) -> jump to same-pane raw_qa -> return -> drain async queue.
+	parentCopy := *a.state().Selected
+	parentPageCopy := a.state().SourcePage
+	subItem := Item{
+		ID: subSessID, Dataset: datasetID, Kind: "会话", Title: "子会话任务",
+		Session: &Session{ID: subSessID, Dataset: datasetID, User: userID, Agent: agentID, ArchiveBacked: true, IsSubagent: true, ParentSessionID: sessionID, SubagentRole: "verifier"},
+	}
+	subPage, err := control.rawSessionHistory(ctx, subItem, 0, 0)
+	check(err)
+	subItem, subPagePtr := sessionItemFromHistoryPage(subItem, subPage)
+	rawPane = a.state()
+	rawPane.Selected = &subItem
+	rawPane.SourcePage = subPagePtr
+	rawPane.SubagentParent = &parentCopy
+	rawPane.SubagentParentPage = parentPageCopy
+
+	a.openSessionRecallHit(rawPane, byDoc["rawqa:"+prevEntryID])
+	drainReading(t, updates, func() bool { return !a.state().Loading && !a.state().Reading })
+	a.returnFromSessionRecall()
+	drainReading(t, updates, func() bool { return !a.state().Loading && !a.state().Reading })
+	if a.state().Selected == nil || a.state().Selected.ID != subSessID ||
+		a.state().SubagentParent == nil || a.state().SubagentParent.ID != sessionID ||
+		a.state().SourcePage == nil || a.state().Error != "" || a.searchUI.Open {
+		t.Fatalf("subagent source session lost after raw_qa return: sel=%+v parent=%+v page=%v err=%q searchOpen=%v",
+			a.state().Selected, a.state().SubagentParent, a.state().SourcePage != nil, a.state().Error, a.searchUI.Open)
 	}
 }

@@ -34,6 +34,12 @@ type readingLocation struct {
 	SessionHistory                                         []Item
 	SessionPage                                            *SessionHistoryPage
 	SessionReturn                                          *readingLocation
+	SessionSubagentParent                                  *Item
+	SessionSubagentParentPage                              *SessionHistoryPage
+	SessionItems                                           []Item
+	SessionRawNextCursor                                   string
+	SessionMore                                            bool
+	SessionLoaded                                          bool
 }
 
 func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
@@ -47,6 +53,17 @@ func (a *App) captureSessionRecallOrigin(s *pane) *readingLocation {
 		loc.SessionHistory = slices.Clone(s.History)
 		loc.SessionPage = s.SourcePage
 		loc.SessionReturn = s.SourceReturn
+		if s.SubagentParent != nil {
+			parentCopy := *s.SubagentParent
+			loc.SessionSubagentParent = &parentCopy
+		}
+		loc.SessionSubagentParentPage = s.SubagentParentPage
+		if s.Loaded {
+			loc.SessionLoaded = true
+			loc.SessionMore = s.More
+			loc.SessionRawNextCursor = s.RawNextCursor
+			loc.SessionItems = slices.Clone(s.Items)
+		}
 	}
 	return loc
 }
@@ -98,6 +115,9 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 	a.fromOverview, a.overviewSourceFloor = v.FromOverview, v.Floors
 	if v.FromSessionRecall && v.SessionItem != nil {
 		s := a.state()
+		cancelPaneLoad(s)
+		s.request++
+		s.Loading = false
 		cancelPaneRead(s)
 		s.readRequest++
 		itemCopy := *v.SessionItem
@@ -105,10 +125,25 @@ func (a *App) restoreReadingLocation(v *readingLocation) {
 		s.History = slices.Clone(v.SessionHistory)
 		s.SourcePage = v.SessionPage
 		s.SourceReturn = v.SessionReturn
+		if v.SessionSubagentParent != nil {
+			parentCopy := *v.SessionSubagentParent
+			s.SubagentParent = &parentCopy
+		} else {
+			s.SubagentParent = nil
+		}
+		s.SubagentParentPage = v.SessionSubagentParentPage
+		if v.SessionLoaded {
+			s.Items = slices.Clone(v.SessionItems)
+			s.More = v.SessionMore
+			s.RawNextCursor = v.SessionRawNextCursor
+			s.Loaded = true
+		}
 		s.RawRecall = nil
 		s.Reading, s.SessionTools, s.SessionSubagents, s.Error = false, false, false, ""
-		if !containsReadingItem(s.Items, itemCopy.Key()) {
+		if s.SubagentParent == nil && !containsReadingItem(s.Items, itemCopy.Key()) {
 			s.Items = append([]Item{itemCopy}, s.Items...)
+		} else if s.SubagentParent != nil && !containsReadingItem(s.Items, s.SubagentParent.Key()) {
+			s.Items = append([]Item{*s.SubagentParent}, s.Items...)
 		}
 		s.RevealItem = itemCopy.Key()
 	}
@@ -303,7 +338,8 @@ func (a *App) projectReading(c *ui.Context) {
 
 func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 	recall := s.RawRecall
-	fromSearch := a.hasSearchOriginFor(s)
+	fromSessionRecall := a.hasSearchOriginFor(s) && a.searchOrigin.FromSessionRecall
+	fromSearch := a.hasSearchOriginFor(s) && !fromSessionRecall
 	title := fmt.Sprintf("本次召回 · %d 条原始问答", recall.TotalHits)
 	if fromSearch {
 		title = "搜索命中 · 原始问答"
@@ -327,7 +363,9 @@ func (a *App) rawRecallBanner(c *ui.Context, s *pane) {
 				kitui.TextButton(c, &tok.Tokens, fmt.Sprintf("切换会话 (%d/%d)", recall.SessionIndex+1, count), func() { a.openRawRecallSession(s, (recall.SessionIndex+1)%count) })
 			}
 			ui.Spacer(c)
-			if fromSearch {
+			if fromSessionRecall {
+				kitui.TextButton(c, &tok.Tokens, "返回会话", a.returnFromSessionRecall)
+			} else if fromSearch {
 				kitui.TextButton(c, &tok.Tokens, "返回搜索", a.returnToSearch)
 			} else {
 				kitui.TextButton(c, &tok.Tokens, "返回动态", func() { a.navigate("总览", 0) })
