@@ -2,12 +2,15 @@ package daemon
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -97,4 +100,102 @@ func TestLegacyReceiptBlocksNewOwnerUntilRecovery(t *testing.T) {
 		t.Fatalf("original receipt was not archived: %+v", result)
 	}
 	assertOwner(t, store, false, false, "")
+}
+
+func TestStopCleansUpProcessGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		leaderScript string
+		grace        time.Duration
+	}{
+		{
+			name: "leader exits on SIGTERM leaving surviving child in group",
+			leaderScript: `
+trap 'exit 0' TERM
+(trap '' TERM; sleep 30) &
+echo $! > "$CHILD_PID_FILE"
+while true; do sleep 1; done
+`,
+			grace: time.Second,
+		},
+		{
+			name: "leader ignores SIGTERM and SIGKILL escalates to process group",
+			leaderScript: `
+trap '' TERM
+(trap '' TERM; sleep 30) &
+echo $! > "$CHILD_PID_FILE"
+while true; do sleep 1; done
+`,
+			grace: 150 * time.Millisecond,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := t.TempDir()
+			config := filepath.Join(store, "runtime.json")
+			childPIDFile := filepath.Join(store, "child.pid")
+			logPath := filepath.Join(store, "logs", "leader.log")
+
+			cmd, err := SpawnDetached(SpawnOptions{
+				Command: "/bin/sh",
+				Args:    []string{"-c", tc.leaderScript},
+				Dir:     store,
+				Env:     append(os.Environ(), "CHILD_PID_FILE="+childPIDFile),
+				LogPath: logPath,
+			})
+			must(t, err)
+			leaderPID := cmd.Process.Pid
+			done := make(chan struct{})
+			go func() {
+				_ = cmd.Wait()
+				close(done)
+			}()
+			t.Cleanup(func() {
+				_ = syscall.Kill(-leaderPID, syscall.SIGKILL)
+				<-done
+			})
+
+			var childPID int
+			until(t, func() bool {
+				raw, readErr := os.ReadFile(childPIDFile)
+				if readErr != nil {
+					return false
+				}
+				parsed, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+				if parseErr != nil || parsed <= 1 {
+					return false
+				}
+				childPID = parsed
+				return !processGone(childPID)
+			})
+
+			started, err := ProcessStartTime(t.Context(), leaderPID)
+			must(t, err)
+			rec := OwnerRecord{
+				PID:        leaderPID,
+				Started:    started,
+				Phase:      "ready",
+				ConfigPath: config,
+				StoreRoot:  store,
+			}
+			raw, err := json.Marshal(rec)
+			must(t, err)
+			must(t, os.WriteFile(filepath.Join(store, OwnerReceiptName), raw, 0o600))
+
+			err = Stop(t.Context(), StopOwnerOptions{
+				StoreRoot:  store,
+				ConfigPath: config,
+				Grace:      tc.grace,
+				KillWait:   2 * time.Second,
+			})
+			must(t, err)
+
+			if ProcessGroupExists(leaderPID) {
+				t.Fatalf("process group -%d still exists after Stop", leaderPID)
+			}
+			if !processGone(childPID) {
+				t.Fatalf("surviving child pid %d still alive after Stop", childPID)
+			}
+			assertOwner(t, store, false, false, "")
+		})
+	}
 }

@@ -24,7 +24,10 @@ var errExtractionNotStarted = errors.New("extraction request not started")
 var errRetryEngine = errors.New("project retry engine operation")
 var errExtractionResultUnconfirmed = errors.New("extraction result unconfirmed")
 
-const stopCancelBarrierTimeout = 7 * time.Second
+const (
+	stopDrainTimeout         = 2 * time.Second
+	stopCancelBarrierTimeout = 3 * time.Second
+)
 
 var ErrWorkersStillActive = errors.New("inbox workers still active after shutdown barrier")
 
@@ -144,19 +147,19 @@ func (w *InboxWorker) Stop(ctx context.Context) error {
 	if barrierTimeout <= 0 {
 		barrierTimeout = stopCancelBarrierTimeout
 	}
-	var drainC <-chan time.Time
+	drainWait := stopDrainTimeout
 	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > barrierTimeout+time.Second {
-			drainTimer := time.NewTimer(rem - barrierTimeout)
-			defer drainTimer.Stop()
-			drainC = drainTimer.C
+		if rem := time.Until(deadline); rem > barrierTimeout && rem-barrierTimeout < drainWait {
+			drainWait = rem - barrierTimeout
 		}
 	}
+	drainTimer := time.NewTimer(drainWait)
+	defer drainTimer.Stop()
 	var joinErr error
 	select {
 	case <-run.done:
 		return nil
-	case <-drainC:
+	case <-drainTimer.C:
 	case <-ctx.Done():
 		joinErr = ctx.Err()
 	}

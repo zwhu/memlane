@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -217,23 +218,52 @@ func readBoundedLine(r *bufio.Reader, limit int) (line []byte, tooLong, eof bool
 	}
 }
 
+var mcpConnRefusedBackoffs = []time.Duration{
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	400 * time.Millisecond,
+	800 * time.Millisecond,
+	1000 * time.Millisecond,
+	1500 * time.Millisecond,
+	2000 * time.Millisecond,
+}
+
 func forwardMCPFrame(ctx context.Context, client *http.Client, endpoint, token string, timeout time.Duration, raw []byte) []byte {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
-	if err != nil {
-		return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("X-Api-Key", token)
+	var (
+		resp *http.Response
+		err  error
+	)
+	for attempt := 0; ; attempt++ {
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(raw))
+		if reqErr != nil {
+			return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("X-Api-Key", token)
 
-	resp, err := client.Do(req)
-	if err != nil {
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
+		if !errors.Is(err, syscall.ECONNREFUSED) || attempt >= len(mcpConnRefusedBackoffs) {
+			return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
+		}
+		timer := time.NewTimer(mcpConnRefusedBackoffs[attempt])
+		select {
+		case <-reqCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return nil
+			}
+			return mcpErrorForFrame(raw, -32603, "Memlane gateway unavailable")
+		case <-timer.C:
+		}
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {

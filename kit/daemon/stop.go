@@ -243,6 +243,8 @@ func Stop(ctx context.Context, opts StopOwnerOptions) error {
 	if pid <= 1 || pid == os.Getpid() {
 		return ErrOwnerProcessChanged
 	}
+	pgid, pgidErr := syscall.Getpgid(pid)
+	isGroupLeader := pgidErr == nil && pgid == pid
 	match := func() (bool, error) {
 		alive, err := boundedStartMatch(context.WithoutCancel(ctx), pid, started)
 		if err != nil && !processGone(pid) {
@@ -269,8 +271,17 @@ func Stop(ctx context.Context, opts StopOwnerOptions) error {
 			return err
 		}
 		alive, err := match()
-		if err != nil || !alive {
+		if err != nil {
 			return err
+		}
+		if !alive {
+			if isGroupLeader && ProcessGroupExists(pid) {
+				return signal(-pid, sig)
+			}
+			return nil
+		}
+		if sig == syscall.SIGKILL && isGroupLeader {
+			return signal(-pid, sig)
 		}
 		return signal(pid, sig)
 	}
@@ -280,13 +291,38 @@ func Stop(ctx context.Context, opts StopOwnerOptions) error {
 	if parent {
 		return send(syscall.SIGTERM)
 	}
-	if err := terminate(ctx, opts.Grace, opts.KillWait, send, released); err != nil || !dirty {
+	if err := terminate(ctx, opts.Grace, opts.KillWait, send, released); err != nil {
 		return err
+	}
+	if isGroupLeader && ProcessGroupExists(pid) {
+		if err := cleanupProcessGroup(context.WithoutCancel(ctx), pid, opts.Grace, opts.KillWait); err != nil {
+			return err
+		}
+	}
+	if !dirty {
+		return nil
 	}
 	reconcile, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
 	_, err := recoverOwner(reconcile, RecoverOptions{StoreRoot: opts.StoreRoot, ConfigPath: opts.ConfigPath}, verify)
 	return err
+}
+
+func cleanupProcessGroup(ctx context.Context, pid int, grace, killWait time.Duration) error {
+	if !ProcessGroupExists(pid) {
+		return nil
+	}
+	groupGrace := min(positiveOr(grace, DefaultShutdownTimeout), 500*time.Millisecond)
+	send := func(sig syscall.Signal) error {
+		if !ProcessGroupExists(pid) {
+			return nil
+		}
+		return signal(-pid, sig)
+	}
+	done := func() (bool, error) {
+		return !ProcessGroupExists(pid), nil
+	}
+	return terminate(ctx, groupGrace, killWait, send, done)
 }
 
 func boundedStartMatch(ctx context.Context, pid int, start string) (bool, error) {

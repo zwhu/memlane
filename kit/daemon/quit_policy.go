@@ -67,6 +67,21 @@ func (c *QuitCoordinator) SetRefuseQuitOnShutdownError(refuse bool) {
 	c.refuseQuitOnError = refuse
 }
 
+func (c *QuitCoordinator) PrepareRelaunchKeepDaemon() {
+	c.mu.Lock()
+	c.skipStopOnQuit = true
+	c.mu.Unlock()
+}
+
+func (c *QuitCoordinator) HandleQuitCanceled() {
+	c.mu.Lock()
+	if !c.shutdownRunning {
+		c.skipStopOnQuit = false
+		c.quitting = false
+	}
+	c.mu.Unlock()
+}
+
 func (c *QuitCoordinator) RequestQuit(stopServices bool) {
 	if !stopServices {
 		c.mu.Lock()

@@ -99,6 +99,69 @@ func TestQuitRefusesPanicThenRetries(t *testing.T) {
 	}
 }
 
+func TestQuitPrepareRelaunchKeepDaemonAndCancel(t *testing.T) {
+	var stops, prevented atomic.Int32
+	quit := make(chan struct{}, 2)
+	coordinator := NewQuitCoordinator(QuitCoordinatorConfig{
+		KeepAlive: func() bool { return false },
+		Shutdown: func(context.Context) error {
+			stops.Add(1)
+			return nil
+		},
+		RequestQuit: func() { quit <- struct{}{} },
+	})
+	prevent := func() { prevented.Add(1) }
+
+	// PrepareRelaunchKeepDaemon lets HandleBeforeQuit proceed without stopping daemon
+	// even when KeepAlive() is false.
+	coordinator.PrepareRelaunchKeepDaemon()
+	coordinator.HandleBeforeQuit(prevent)
+	if stops.Load() != 0 || prevented.Load() != 0 || !coordinator.IsQuitting() {
+		t.Fatalf("after PrepareRelaunchKeepDaemon: stops=%d prevented=%d quitting=%v",
+			stops.Load(), prevented.Load(), coordinator.IsQuitting())
+	}
+
+	// If the relaunch quit is canceled, HandleQuitCanceled clears skipStopOnQuit and quitting.
+	coordinator.HandleQuitCanceled()
+	if coordinator.IsQuitting() {
+		t.Fatal("expected IsQuitting() == false after HandleQuitCanceled")
+	}
+
+	// Subsequent Cmd+Q must NOT skip shutdown: it must prevent default, run Shutdown, and request quit.
+	coordinator.HandleBeforeQuit(prevent)
+	receive(t, quit)
+	if stops.Load() != 1 || prevented.Load() != 1 || !coordinator.IsQuitting() {
+		t.Fatalf("after cancel -> Cmd+Q: stops=%d prevented=%d quitting=%v",
+			stops.Load(), prevented.Load(), coordinator.IsQuitting())
+	}
+}
+
+func TestQuitHandleQuitCanceledIgnoredDuringActiveShutdown(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	quit := make(chan struct{}, 1)
+	coordinator := NewQuitCoordinator(QuitCoordinatorConfig{
+		KeepAlive: func() bool { return false },
+		Shutdown: func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		},
+		RequestQuit: func() { quit <- struct{}{} },
+	})
+
+	var prevented atomic.Int32
+	coordinator.HandleBeforeQuit(func() { prevented.Add(1) })
+	receive(t, started)
+	// Simulates mygo firing OnQuitCanceled while shutdown is running.
+	coordinator.HandleQuitCanceled()
+	close(release)
+	receive(t, quit)
+	if prevented.Load() != 1 || !coordinator.IsQuitting() {
+		t.Fatalf("prevented=%d quitting=%v", prevented.Load(), coordinator.IsQuitting())
+	}
+}
+
 func receive[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {

@@ -40,7 +40,7 @@ type firstRuntimeOptions struct {
 func defaultFirstRuntimeOptions() firstRuntimeOptions {
 	return firstRuntimeOptions{
 		readyPollInterval: 150 * time.Millisecond,
-		stopGrace:         10 * time.Second,
+		stopGrace:         8 * time.Second,
 		killWait:          3 * time.Second,
 	}
 }

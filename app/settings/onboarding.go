@@ -178,6 +178,10 @@ type EnvironmentSetupState struct {
 	Error                 string
 	Status                bootstrap.LocalRuntimeStatus
 
+	startingRetryCount    int
+	startingRetryInterval time.Duration
+	startingRetryTimer    *time.Timer
+
 	startRuntimeHook   func(ctx context.Context, configPath string) (Config, error)
 	inspectRuntimeHook func(ctx context.Context, configPath string) (bootstrap.LocalRuntimeStatus, error)
 }
@@ -442,11 +446,20 @@ func (a *Controller) ensureLocalRuntimeStarted() {
 	}()
 }
 
+const (
+	ownerStartingRetryInterval = time.Second
+	ownerStartingMaxRetries    = 15
+)
+
 func (a *Controller) InspectOwnerRuntimeStatusAsync() {
 	s := &a.environment
 	if s.Loading || s.Busy || a.config.FirstInstall == nil || a.config.ConfigFile == "" || !a.canDispatch() {
 		s.OwnerStatusChecked = true
 		return
+	}
+	if s.startingRetryTimer != nil {
+		s.startingRetryTimer.Stop()
+		s.startingRetryTimer = nil
 	}
 	s.Loading = true
 	config := a.config
@@ -474,12 +487,14 @@ func (a *Controller) InspectOwnerRuntimeStatusAsync() {
 		a.dispatch(func() {
 			s.Loading, s.OwnerStatusChecked = false, true
 			if err != nil {
+				s.startingRetryCount = 0
 				s.Error = bootstrap.RedactInstallerText(err.Error())
 				return
 			}
 			s.Loaded, s.Status = true, status
 			switch status.State {
 			case "ready":
+				s.startingRetryCount = 0
 				if status.StaleRuntime {
 					s.RuntimeStarted = false
 					if !s.AutoStartAttempted {
@@ -488,12 +503,32 @@ func (a *Controller) InspectOwnerRuntimeStatusAsync() {
 				} else {
 					s.RuntimeStarted, s.Error = true, ""
 				}
+			case "starting":
+				s.RuntimeStarted = false
+				if s.startingRetryCount < ownerStartingMaxRetries && !s.Busy && a.canDispatch() {
+					s.startingRetryCount++
+					interval := s.startingRetryInterval
+					if interval <= 0 {
+						interval = ownerStartingRetryInterval
+					}
+					if s.startingRetryTimer != nil {
+						s.startingRetryTimer.Stop()
+					}
+					s.startingRetryTimer = time.AfterFunc(interval, func() {
+						a.dispatch(func() {
+							s.startingRetryTimer = nil
+							a.InspectOwnerRuntimeStatusAsync()
+						})
+					})
+				}
 			case "stopped":
+				s.startingRetryCount = 0
 				s.RuntimeStarted = false
 				if !s.AutoStartAttempted {
 					a.ensureLocalRuntimeStarted()
 				}
 			case "error":
+				s.startingRetryCount = 0
 				s.RuntimeStarted = false
 				s.Error = bootstrap.RedactInstallerText(status.Detail)
 			}

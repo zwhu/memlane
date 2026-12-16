@@ -14,6 +14,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2156,6 +2158,75 @@ func TestCodexSubagentRoutingAndSubagentStop(t *testing.T) {
 				payload := scopedPayload(t, workspace, parentUUID, tc.fields)
 				skippedHook(t, HostCodex, SubagentStop, payload, cfg, requests)
 			})
+		}
+	})
+}
+
+func TestForwardRetriesLoopbackConnRefusedOnly(t *testing.T) {
+	key := privateKey(t)
+
+	t.Run("retries ECONNREFUSED and preserves payload body", func(t *testing.T) {
+		var attempts atomic.Int32
+		var gotPayload object
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) < 3 {
+				return nil, syscall.ECONNREFUSED
+			}
+			defer r.Body.Close()
+			if err := json.NewDecoder(r.Body).Decode(&gotPayload); err != nil {
+				t.Errorf("decode retry body: %v", err)
+			}
+			w := httptest.NewRecorder()
+			w.WriteHeader(http.StatusAccepted)
+			return w.Result(), nil
+		})}
+		cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+		err := forward(context.Background(), cfg, "/ingest", object{"message_id": "m-retry"}, nil)
+		requireOK(t, err)
+		if attempts.Load() != 3 {
+			t.Fatalf("attempts = %d, want 3", attempts.Load())
+		}
+		if gotPayload["message_id"] != "m-retry" {
+			t.Fatalf("retried body = %+v", gotPayload)
+		}
+	})
+
+	t.Run("does not retry non-ECONNREFUSED transport errors", func(t *testing.T) {
+		var attempts atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return nil, syscall.ECONNRESET
+		})}
+		cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+		err := forward(context.Background(), cfg, "/ingest", object{"message_id": "m-reset"}, nil)
+		if !errors.Is(err, ErrTransport) {
+			t.Fatalf("err = %v, want ErrTransport", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
+		}
+	})
+
+	t.Run("honors ctx cancellation during retry backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				cancel()
+			}
+			return nil, syscall.ECONNREFUSED
+		})}
+		cfg := Config{GatewayURL: "http://127.0.0.1:1234", KeyFile: key, HTTPClient: client}
+		start := time.Now()
+		err := forward(ctx, cfg, "/ingest", object{"message_id": "m-cancel"}, nil)
+		if !errors.Is(err, ErrTransport) {
+			t.Fatalf("err = %v, want ErrTransport", err)
+		}
+		if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+			t.Fatalf("canceled forward took %v, expected prompt return", elapsed)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("attempts = %d, want 1", attempts.Load())
 		}
 	})
 }

@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -538,6 +539,27 @@ func defaultTimeout(path string) time.Duration {
 	return defaultIngestTimeout
 }
 
+var hookConnRefusedBackoffs = []time.Duration{
+	50 * time.Millisecond,
+	100 * time.Millisecond,
+	200 * time.Millisecond,
+	400 * time.Millisecond,
+	600 * time.Millisecond,
+	800 * time.Millisecond,
+	850 * time.Millisecond,
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func forward(ctx context.Context, cfg Config, path string, payload object, result any) error {
 	if err := ValidateGatewayURL(cfg.GatewayURL); err != nil {
 		return err
@@ -568,15 +590,25 @@ func forward(ctx context.Context, cfg Config, path string, payload object, resul
 	if err != nil {
 		return ErrInput
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.Replace(strings.TrimRight(cfg.GatewayURL, "/"), "http://localhost:", "http://127.0.0.1:", 1)+path, bytes.NewReader(data))
-	if err != nil {
-		return ErrInvalidGateway
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Api-Key", token)
-	resp, err := client.Do(req)
-	if err != nil {
-		return ErrTransport
+	targetURL := strings.Replace(strings.TrimRight(cfg.GatewayURL, "/"), "http://localhost:", "http://127.0.0.1:", 1) + path
+	var resp *http.Response
+	for attempt := 0; ; attempt++ {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(data))
+		if reqErr != nil {
+			return ErrInvalidGateway
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", token)
+		resp, err = client.Do(req)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.ECONNREFUSED) || attempt >= len(hookConnRefusedBackoffs) {
+			return ErrTransport
+		}
+		if !sleepWithContext(ctx, hookConnRefusedBackoffs[attempt]) {
+			return ErrTransport
+		}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

@@ -412,6 +412,85 @@ func TestInspectOwnerRuntimeStatusAutoReplacesStaleDaemon(t *testing.T) {
 	require(t, len(a.config.Projects) == 1 && a.config.Projects[0].ID == "p-existing", "expected hot-swap to preserve already-loaded projects")
 }
 
+func TestInspectOwnerRuntimeStatusRetriesWhileStartingThenHotSwaps(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	a := newTestHost(Config{
+		ConfigFile:     cfgPath,
+		FirstInstall:   &bootstrap.FirstInstallation{Schema: 1, StoreID: "0123456789abcdef0123456789abcdef"},
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+	}, nil)
+	a.initialSetup = false
+	a.environment.startingRetryInterval = 5 * time.Millisecond
+
+	var inspectCalls atomic.Int32
+	var hotSwapped atomic.Bool
+	a.environment.inspectRuntimeHook = func(context.Context, string) (bootstrap.LocalRuntimeStatus, error) {
+		if inspectCalls.Add(1) <= 2 {
+			return bootstrap.LocalRuntimeStatus{State: "starting"}, nil
+		}
+		return bootstrap.LocalRuntimeStatus{State: "ready", StaleRuntime: true}, nil
+	}
+	a.environment.startRuntimeHook = func(_ context.Context, _ string) (Config, error) {
+		hotSwapped.Store(true)
+		return a.config, nil
+	}
+	updates := make(chan func(), 32)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	a.InspectOwnerRuntimeStatusAsync()
+	deadline := time.After(3 * time.Second)
+	for !a.environment.RuntimeStarted {
+		select {
+		case fn := <-updates:
+			fn()
+		case <-deadline:
+			t.Fatalf("timed out waiting for starting->ready hot-swap (inspectCalls=%d, hotSwapped=%v)", inspectCalls.Load(), hotSwapped.Load())
+		}
+	}
+	require(t, inspectCalls.Load() == 3, "expected 2 starting polls + 1 ready poll")
+	require(t, hotSwapped.Load(), "expected stale runtime to hot-swap after starting transitions to ready")
+	require(t, a.environment.startingRetryCount == 0, "expected startingRetryCount reset after ready")
+}
+
+func TestInspectOwnerRuntimeStatusStartingRetryIsBounded(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
+	a := newTestHost(Config{
+		ConfigFile:     cfgPath,
+		FirstInstall:   &bootstrap.FirstInstallation{Schema: 1, StoreID: "0123456789abcdef0123456789abcdef"},
+		ProjectControl: &ProjectControlConfig{URL: "http://127.0.0.1:18790"},
+	}, nil)
+	a.initialSetup = false
+	a.environment.startingRetryInterval = 2 * time.Millisecond
+
+	var inspectCalls atomic.Int32
+	a.environment.inspectRuntimeHook = func(context.Context, string) (bootstrap.LocalRuntimeStatus, error) {
+		inspectCalls.Add(1)
+		return bootstrap.LocalRuntimeStatus{State: "starting"}, nil
+	}
+	updates := make(chan func(), 64)
+	a.dispatch = func(fn func()) { updates <- fn }
+
+	a.InspectOwnerRuntimeStatusAsync()
+	wantCalls := int32(1 + ownerStartingMaxRetries)
+	deadline := time.After(3 * time.Second)
+	for inspectCalls.Load() < wantCalls || a.environment.Loading {
+		select {
+		case fn := <-updates:
+			fn()
+		case <-deadline:
+			t.Fatalf("timed out waiting for bounded starting retries (got %d/%d)", inspectCalls.Load(), wantCalls)
+		}
+	}
+	// Ensure no further retry fires after reaching the cap.
+	select {
+	case fn := <-updates:
+		fn()
+		t.Fatalf("unexpected retry beyond cap (inspectCalls=%d)", inspectCalls.Load())
+	case <-time.After(25 * time.Millisecond):
+	}
+	require(t, inspectCalls.Load() == wantCalls, "expected exactly 1 + ownerStartingMaxRetries inspections")
+}
+
 func TestDirectoryFailureTriggersImmediateLocalRuntimeAutoStart(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "runtime.json")
 	tokenPath := filepath.Join(t.TempDir(), "management.token")
