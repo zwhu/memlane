@@ -582,3 +582,82 @@ func TestCaptureInAppUpdaterScreenshots(t *testing.T) {
 		}
 	}
 }
+
+func TestSetCurrentVersionReevaluatesConsumedReceiptBidirectionally(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "client-state.json")
+	receiptPath := filepath.Join(dir, updates.PendingUpdateReceiptFile)
+
+	// Receipt targets compile-time AppVersion, so New() initially treats it as satisfied.
+	if err := updates.WritePendingUpdateReceipt(receiptPath, updates.PendingUpdateReceipt{
+		FromVersion:       "0.1.0-beta.8",
+		TargetVersion:     AppVersion,
+		RelaunchRequested: true,
+	}); err != nil {
+		t.Fatalf("write receipt: %v", err)
+	}
+
+	a := New(Config{ClientStateFile: stateFile}, nil)
+	if a.updateCheck.PendingFailedNotice != "" {
+		t.Fatalf("expected no notice before SetCurrentVersion, got %q", a.updateCheck.PendingFailedNotice)
+	}
+
+	// Real runtime version (e.g. mygo.App.Version()) is older than TargetVersion -> must surface TCC notice.
+	a.SetCurrentVersion("0.1.0-beta.8")
+	if a.updateCheck.PendingFailedVersion != AppVersion || !strings.Contains(a.updateCheck.PendingFailedNotice, "App 管理") {
+		t.Fatalf("expected TCC notice after SetCurrentVersion(0.1.0-beta.8), version=%q notice=%q",
+			a.updateCheck.PendingFailedVersion, a.updateCheck.PendingFailedNotice)
+	}
+
+	// Setting version >= TargetVersion clears the notice again.
+	a.SetCurrentVersion(AppVersion)
+	if a.updateCheck.PendingFailedVersion != "" || a.updateCheck.PendingFailedNotice != "" {
+		t.Fatalf("expected notice cleared after SetCurrentVersion(%s), version=%q notice=%q",
+			AppVersion, a.updateCheck.PendingFailedVersion, a.updateCheck.PendingFailedNotice)
+	}
+}
+
+func TestCheckForUpdatesUsesFreshFallbackContextAfterInAppTimeout(t *testing.T) {
+	prevTimeout := inAppCheckTimeout
+	inAppCheckTimeout = 40 * time.Millisecond
+	t.Cleanup(func() { inAppCheckTimeout = prevTimeout })
+
+	var apiHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode([]githubReleaseRecord{
+			{
+				TagName:    "v0.1.0-beta.11",
+				Name:       "v0.1.0-beta.11",
+				HTMLURL:    "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.11",
+				Prerelease: true,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	a, withLock, wait := newUpdateTestApp(t, filepath.Join(t.TempDir(), "client-state.json"))
+	a.updateCheck.apiURL = srv.URL + "/repos/zwhu/memlane/releases"
+	a.InAppUpdater = &mockInAppUpdater{
+		checkFn: func(ctx context.Context) (*InAppUpdate, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	withLock(func() { a.CheckForUpdates() })
+	wait(func() bool { return !a.updateCheck.Checking })
+
+	withLock(func() {
+		if a.updateCheck.Phase != updatePhaseAvailableManual {
+			t.Fatalf("expected fallback to available_manual after in-app timeout, got phase=%q err=%q", a.updateCheck.Phase, a.updateCheck.Error)
+		}
+		if a.updateCheck.LatestVersion != "v0.1.0-beta.11" {
+			t.Fatalf("expected fallback version v0.1.0-beta.11, got %q", a.updateCheck.LatestVersion)
+		}
+	})
+	if apiHits.Load() < 1 {
+		t.Fatalf("expected fallback to hit API with a fresh live context, hits=%d", apiHits.Load())
+	}
+}

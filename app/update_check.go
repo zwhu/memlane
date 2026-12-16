@@ -15,6 +15,11 @@ import (
 	kitui "github.com/zwhu/memlane/kit/ui"
 )
 
+var (
+	inAppCheckTimeout    = 10 * time.Second
+	fallbackCheckTimeout = 10 * time.Second
+)
+
 const (
 	AppVersion            = updates.AppVersion
 	defaultReleasesAPIURL = updates.DefaultReleasesAPIURL
@@ -87,6 +92,7 @@ type updateCheckState struct {
 
 	// Post-restart pending-update failure notice (e.g. macOS App Management TCC).
 	ReceiptChecked         bool
+	consumedReceipt        *updates.PendingUpdateReceipt
 	PendingFailedVersion   string
 	PendingFailedNotice    string
 	PendingFailedDismissed bool
@@ -123,9 +129,13 @@ func (a *App) currentAppVersion() string {
 }
 
 // SetCurrentVersion overrides the running app version (e.g. from mygo.App.Version())
-// and clears any post-restart failure notice that is already satisfied by the real version.
+// and re-evaluates any consumed pending-update receipt in both directions.
 func (a *App) SetCurrentVersion(version string) {
 	a.CurrentVersion = strings.TrimSpace(version)
+	if a.updateCheck.consumedReceipt != nil {
+		a.applyConsumedPendingUpdateReceipt(*a.updateCheck.consumedReceipt)
+		return
+	}
 	if a.updateCheck.PendingFailedVersion != "" && updates.CompareSemver(a.currentAppVersion(), a.updateCheck.PendingFailedVersion) >= 0 {
 		a.updateCheck.PendingFailedVersion = ""
 		a.updateCheck.PendingFailedNotice = ""
@@ -190,10 +200,15 @@ func (a *App) ConsumePendingUpdateReceiptAsync() {
 }
 
 func (a *App) applyConsumedPendingUpdateReceipt(receipt updates.PendingUpdateReceipt) {
+	r := receipt
+	u := &a.updateCheck
+	u.consumedReceipt = &r
 	if !updates.IsPendingUpdateFailed(a.currentAppVersion(), receipt) {
+		u.PendingFailedVersion = ""
+		u.PendingFailedNotice = ""
+		u.PendingFailedDismissed = false
 		return
 	}
-	u := &a.updateCheck
 	u.PendingFailedVersion = strings.TrimSpace(receipt.TargetVersion)
 	u.PendingFailedNotice = pendingUpdateTCCGuidance
 	u.PendingFailedDismissed = false
@@ -249,16 +264,15 @@ func (a *App) CheckForUpdates() {
 	seq := u.checkSeq
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-
 		probed := false
 		supported := false
 		if updater != nil {
 			probed = true
 			supported = updater.ProbeEnabled()
 			if supported {
-				upd, checkErr := updater.Check(ctx)
+				inAppCtx, inAppCancel := context.WithTimeout(context.Background(), inAppCheckTimeout)
+				upd, checkErr := updater.Check(inAppCtx)
+				inAppCancel()
 				if checkErr == nil {
 					a.Update(func() {
 						st := &a.updateCheck
@@ -325,9 +339,12 @@ func (a *App) CheckForUpdates() {
 			}
 		}
 
+		fallbackCtx, fallbackCancel := context.WithTimeout(context.Background(), fallbackCheckTimeout)
+		defer fallbackCancel()
+
 		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.Proxy = bootstrap.ProxyFunc(ctx)
-		latest, relURL, relName, hasUpdate, err := fetchLatestRelease(ctx, &http.Client{Timeout: 10 * time.Second, Transport: transport}, apiURL, currentVer)
+		transport.Proxy = bootstrap.ProxyFunc(fallbackCtx)
+		latest, relURL, relName, hasUpdate, err := fetchLatestRelease(fallbackCtx, &http.Client{Timeout: fallbackCheckTimeout, Transport: transport}, apiURL, currentVer)
 		a.Update(func() {
 			st := &a.updateCheck
 			if st.checkSeq != seq {

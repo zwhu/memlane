@@ -150,7 +150,6 @@ func (a *App) schedulePostFirstFrameStartup(skipLoginRefresh bool) {
 		if !skipLoginRefresh && !a.desktopPrefs.LoginSynced {
 			a.RefreshOpenAtLoginAsync()
 		}
-		a.ConsumePendingUpdateReceiptAsync()
 		a.ProbeInAppUpdaterAsync()
 	}
 	update := a.Update
