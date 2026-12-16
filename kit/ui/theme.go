@@ -11,7 +11,7 @@ type Tokens struct {
 	Dark                                                               bool
 	AccentHex                                                          string
 	Accent, AccentHover, AccentSoft, AccentSofter, OnAccent            mygoui.Color
-	Bg, BgElevated, Sidebar, SidebarTint, Fill1, Fill2, Hover, Pressed mygoui.Color
+	Bg, BgElevated, Sidebar, SidebarTint, Fill1, Fill2, ChipBg, Hover, Pressed mygoui.Color
 	Border, BorderStrong, SegThumb                                     mygoui.Color
 	Text1, Text2, Text3, Text4, TooltipBg, TooltipText                 mygoui.Color
 	OK, Danger, Warning, ShadowLift, Backdrop                          mygoui.Color
@@ -23,7 +23,7 @@ func LightTokens() *Tokens {
 	return &Tokens{
 		AccentHex: "#5E6AD2", Accent: ac, AccentHover: mygoui.Hex("#5260C8"), AccentSoft: ac.Alpha(.12), AccentSofter: ac.Alpha(.06), OnAccent: mygoui.Hex("#FFFFFF"),
 		Bg: mygoui.Hex("#FFFFFF"), BgElevated: mygoui.Hex("#FFFFFF"), Sidebar: mygoui.Hex("#F4F4F6"), SidebarTint: mygoui.Hex("#F4F4F6").Alpha(.78),
-		Fill1: mygoui.Hex("#F5F5F7"), Fill2: mygoui.Hex("#EDEDF0"), Hover: mygoui.RGBA(0, 0, 0, .04), Pressed: mygoui.RGBA(0, 0, 0, .07),
+		Fill1: mygoui.Hex("#F5F5F7"), Fill2: mygoui.Hex("#EDEDF0"), ChipBg: mygoui.RGBA(0, 0, 0, .07), Hover: mygoui.RGBA(0, 0, 0, .04), Pressed: mygoui.RGBA(0, 0, 0, .07),
 		Border: mygoui.Hex("#E6E6EA"), BorderStrong: mygoui.Hex("#D5D5DB"), SegThumb: mygoui.Hex("#FFFFFF"),
 		Text1: mygoui.Hex("#1B1B1F"), Text2: mygoui.Hex("#55585F"), Text3: mygoui.Hex("#7A7D85"), Text4: mygoui.Hex("#A3A6AD"),
 		TooltipBg: mygoui.Hex("#1B1B1F"), TooltipText: mygoui.Hex("#FFFFFF"),
@@ -38,7 +38,7 @@ func DarkTokens() *Tokens {
 	return &Tokens{
 		Dark: true, AccentHex: "#7C86E8", Accent: ac, AccentHover: mygoui.Hex("#8E97EE"), AccentSoft: ac.Alpha(.18), AccentSofter: ac.Alpha(.08), OnAccent: mygoui.Hex("#FFFFFF"),
 		Bg: mygoui.Hex("#1C1C1F"), BgElevated: mygoui.Hex("#242428"), Sidebar: mygoui.Hex("#242428"), SidebarTint: mygoui.Hex("#202024").Alpha(.78),
-		Fill1: mygoui.Hex("#26262A"), Fill2: mygoui.Hex("#2D2D32"), Hover: mygoui.RGBA(255, 255, 255, .05), Pressed: mygoui.RGBA(255, 255, 255, .08),
+		Fill1: mygoui.Hex("#26262A"), Fill2: mygoui.Hex("#2D2D32"), ChipBg: mygoui.RGBA(255, 255, 255, .09), Hover: mygoui.RGBA(255, 255, 255, .05), Pressed: mygoui.RGBA(255, 255, 255, .08),
 		Border: mygoui.Hex("#2E2E33"), BorderStrong: mygoui.Hex("#3A3A40"), SegThumb: mygoui.Hex("#3A3A40"),
 		Text1: mygoui.Hex("#EDEDF0"), Text2: mygoui.Hex("#A8A9B0"), Text3: mygoui.Hex("#808189"), Text4: mygoui.Hex("#5C5D64"),
 		TooltipBg: mygoui.Hex("#2F2F36"), TooltipText: mygoui.Hex("#EDEDF0"),

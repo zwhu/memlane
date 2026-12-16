@@ -18,6 +18,7 @@ func TestThemesAndTypography(t *testing.T) {
 	for _, dark := range []bool{false, true} {
 		tok := TokensFor(dark)
 		reqf(t, !(tok.Dark != dark || tok.Heat[0] != tok.Fill2), "incorrect palette for dark=%v: %+v", dark, tok)
+		reqf(t, tok.ChipBg.A > 0 && tok.ChipBg.A < 255, "ChipBg must be translucent so chips stay visible on AccentSoft, dark=%v got=%+v", dark, tok.ChipBg)
 		home, sidebar, selected, list := HomeTheme(tok), SidebarTheme(tok), SidebarSelectedTheme(tok), ListTheme(tok)
 		if home.Background != tok.Bg || home.Text != tok.Text1 || home.FontSize != FSBody ||
 			sidebar.Accent != tok.Text2 || sidebar.InactiveAccent != tok.Text2 ||

@@ -62,7 +62,7 @@ var (
 )
 
 func CategoryChip(c *mygoui.Context, tok *Tokens, label, tooltip string) mygoui.Element {
-	return mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(400).SingleLine().Shrink(0).Tooltip(tooltip).Padding(Sp1, Sp2).Radius(RadiusSmall).Background(tok.Fill2).TextColor(tok.Text2)
+	return mygoui.Text(c, label).Font(FontUI).FontSize(FSCaption).FontWeight(400).SingleLine().Shrink(0).Tooltip(tooltip).Padding(Sp1, Sp2).Radius(RadiusSmall).Background(tok.ChipBg).TextColor(tok.Text2)
 }
 
 func AccentChip(c *mygoui.Context, tok *Tokens, label, tip string) mygoui.Element {
