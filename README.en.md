@@ -36,7 +36,7 @@ Memlane keeps that project knowledge on your own Mac, lets every connected agent
 - **Offline distillation & automatic updates** — reuse the model of a locally signed-in agent (or direct LLM provider / local Ollama) to distill high-value lessons offline, filtering noise and superseding outdated memories automatically (preserving history in the Forgotten Box).
 - **Local-first single SQLite store** — archived sessions, distilled memories, and full-text search indexes all live in a single local SQLite database: lightweight, easy to back up, with zero cloud dependency.
 - **Per-project authorization & isolation** — connecting an agent to your Mac does not grant project access; each project is authorized separately with automatic linked git worktree mapping, while general memory and user profiles are stored independently.
-- **Native macOS app** — overview, project tabs (Memory | Raw Records | Forgotten Box | Manage), general memory, user profiles, and global `⌘K` search, in both light and dark appearance.
+- **Native macOS app** — overview, project tabs (Memory | Raw Records | Forgotten Box | Document Reads | Manage), general memory, user profiles, and global `⌘K` search, in both light and dark appearance.
 
 ## Supported agents
 

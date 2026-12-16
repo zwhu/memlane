@@ -266,14 +266,14 @@ func (a *App) projectTabs(c *ui.Context) {
 	switch {
 	case a.kind == "管理" || (a.page == "设置" && a.settingsOrigin != nil):
 		selected = 4
-	case a.kind == "遗忘盒子":
-		selected = 3
 	case a.kind == "文档读取":
+		selected = 3
+	case a.kind == "遗忘盒子":
 		selected = 2
 	case a.kind != "知识":
 		selected = 1
 	}
-	labels := []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"}
+	labels := []string{"记忆", "原始记录", "遗忘盒子", "文档读取", "管理"}
 	activateTab := func(idx int) {
 		a.projectUI.InfoOpen = false
 		if idx != 0 && a.page == "知识" && a.kind == "知识" {
@@ -285,13 +285,13 @@ func (a *App) projectTabs(c *ui.Context) {
 		case 1:
 			a.switchProjectKind("原始记录")
 		case 2:
+			a.switchProjectKind("遗忘盒子")
+		case 3:
 			if a.page == "知识" && a.kind == "文档读取" {
 				a.docReadsReturnToL1()
 				return
 			}
 			a.switchProjectKind("文档读取")
-		case 3:
-			a.switchProjectKind("遗忘盒子")
 		case 4:
 			a.openProjectSettings(a.project)
 		}
@@ -299,7 +299,7 @@ func (a *App) projectTabs(c *ui.Context) {
 	kitui.UnderlineTabsWithReselect(c, &tok.Tokens, "project-view-tabs", "项目视图", &selected, labels, func() {
 		activateTab(selected)
 	}, func(idx int) {
-		if idx == 2 && a.page == "知识" && a.kind == "文档读取" {
+		if idx == 3 && a.page == "知识" && a.kind == "文档读取" {
 			a.docReadsReturnToL1()
 		}
 	})

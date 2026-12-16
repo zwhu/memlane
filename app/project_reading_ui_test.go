@@ -292,13 +292,36 @@ func TestProjectKindSwitchCancelsInFlightAndKeepsPane(t *testing.T) {
 }
 
 func TestProjectReadingTabsOmitRetiredGraphTab(t *testing.T) {
+	wantTabs := []struct {
+		label string
+		kind  string
+	}{
+		{"记忆", "知识"},
+		{"原始记录", "原始记录"},
+		{"遗忘盒子", "遗忘盒子"},
+		{"文档读取", "文档读取"},
+		{"管理", "管理"},
+	}
 	for _, wh := range [][2]int{{1200, 820}, {1440, 900}} {
 		a := projectUIFixture()
 		tt := ui.NewTester(a.View, wh[0], wh[1])
-		for _, tab := range []string{"记忆", "原始记录", "文档读取", "遗忘盒子", "管理"} {
-			requiref(t, tt.HasText(tab), "missing project tab %q", tab)
+		prevX := float32(-1)
+		for _, tab := range wantTabs {
+			requiref(t, tt.HasText(tab.label), "missing project tab %q", tab.label)
+			rect, ok := tt.Find(tab.label)
+			requiref(t, ok, "unable to locate tab node %q", tab.label)
+			requiref(t, rect.X > prevX, "expected project tab %q X=%.1f > prevX=%.1f", tab.label, rect.X, prevX)
+			prevX = rect.X
 		}
 		require(t, !tt.HasText("图谱"), "retired graph tab should not be shown")
+		for _, tab := range wantTabs[1:] {
+			clickProjectUI(t, tt, tab.label)
+			tt.Frame()
+			requiref(t, a.kind == tab.kind, "clicking tab %q got kind=%q, want %q", tab.label, a.kind, tab.kind)
+		}
+		clickProjectUI(t, tt, "记忆")
+		tt.Frame()
+		requiref(t, a.kind == "知识", "clicking tab 记忆 got kind=%q, want 知识", a.kind)
 	}
 }
 

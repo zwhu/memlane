@@ -190,6 +190,28 @@ func TestCaptureVisualCompareScreenshots(t *testing.T) {
 		fgPane.Selected = nil
 		save("project-forgotten-empty", ttFg, dark)
 
+		// 2a2. Project Document Reads (L1 heatmap showing active 4th tab 文档读取)
+		dr := projectUIFixture()
+		dr.SetAppearancePreferenceForTest(dark)
+		dr.page = "知识"
+		dr.kind = "文档读取"
+		drProj := dr.Config.Projects[0]
+		drSt := dr.docReadsStateFor(drProj)
+		drSt.Loaded = true
+		drDaily := make([]int, 91)
+		drDaily[90], drDaily[88], drDaily[85], drDaily[80] = 4, 2, 3, 1
+		drSt.Resp = api.ProjectDocReadsResponse{
+			ProjectID: drProj.ID, DatasetID: drProj.Dataset, TodayDate: "2026-12-16",
+			ActiveSessions30d: 18, ActiveSessions90d: 32,
+			Items: []api.ProjectDocReadItem{
+				{Path: "AGENTS.md", ExistsOnDisk: true, RootSessionCount: 15, DailySessions: drDaily, Sessions30d: 15, Sessions90d: 26, LastReadAt30d: "2026-12-16T09:00:00Z"},
+				{Path: "app/AGENTS.md", ExistsOnDisk: true, RootSessionCount: 9, DailySessions: drDaily, Sessions30d: 9, Sessions90d: 14, LastReadAt30d: "2026-12-16T08:30:00Z"},
+				{Path: "docs/design/visual-standards-v4-20261120.md", ExistsOnDisk: true, RootSessionCount: 6, DailySessions: drDaily, Sessions30d: 6, Sessions90d: 11, LastReadAt30d: "2026-12-15T18:00:00Z"},
+			},
+		}
+		ttDr := ui.NewTester(dr.View, 1200, 820)
+		save("project-doc-reads", ttDr, dark)
+
 		// 2b. New Project dialog with discovered workspace candidates
 		pc := settingsFixture()
 		pc.SetAppearancePreferenceForTest(dark)

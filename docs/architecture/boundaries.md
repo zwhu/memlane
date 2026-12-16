@@ -52,7 +52,7 @@
   core/profiles     各 AI 来源独立用户画像导出与存储（含就近嵌入提示词 prompts/）
   core/hooks        方案 C 宿主 Hook 事件解析、无状态转发与嵌入资产（assets/pi、assets/skills）
   internal/         启动编排（bootstrap）、CLI（setupcli）、控制面传输（controlplane）、运行资产组合（runtimeassets）与更新检查（updates）
-  app/              桌面 UI 根包（总览/阅读/搜索/托盘，项目五标签：记忆/原始记录/文档读取/遗忘盒子/管理）+ 无环子包 (shell/settings) + api/
+  app/              桌面 UI 根包（总览/阅读/搜索/托盘，项目五标签：记忆/原始记录/遗忘盒子/文档读取/管理）+ 无环子包 (shell/settings) + api/
   cmd/memlane       单一 Go 二进制入口（app | daemon | hook | mcp | setup | dev）
 
 =========================== 宿主扩展与静态官网 (非 Go 最小区) ===========================

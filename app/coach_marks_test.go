@@ -28,6 +28,7 @@ func TestCoachMarksFlowAndEscapeDismissal(t *testing.T) {
 	clickProjectUI(t, tt, "下一条")
 	tt.Frame()
 	require(t, tt.HasText("每个项目一份记忆"), tt.Texts())
+	require(t, tt.HasText("项目页分「记忆｜原始记录｜遗忘盒子｜文档读取｜管理」。被推翻或过时的结论自动移入遗忘盒子，只读保留，不再干扰检索。"), tt.Texts())
 	require(t, tt.HasText("2/4"), tt.Texts())
 
 	clickProjectUI(t, tt, "下一条")

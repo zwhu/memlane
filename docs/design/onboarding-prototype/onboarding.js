@@ -586,7 +586,7 @@
         <button class="nav-item" data-act="toast" data-text="（原型）用户画像不在本次范围">${I.user}用户画像</button>
       </nav>
       <div class="side-sec">项目<button class="icon-btn" data-go="review" title="添加项目" aria-label="添加项目">${I.plus}</button></div>
-      <nav class="side-nav" id="navProjects">${pjs.length ? pjs.map((p, k) => `<button class="nav-item" data-act="toast" data-text="（原型）项目页：记忆｜原始记录｜遗忘盒子｜管理">${I.folder}${esc(p.name)}<span class="cnt">${ready && k === 0 ? 1 : 0}</span></button>`).join("") : `<div class="side-empty">还没有项目</div>`}</nav>
+      <nav class="side-nav" id="navProjects">${pjs.length ? pjs.map((p, k) => `<button class="nav-item" data-act="toast" data-text="（原型）项目页：记忆｜原始记录｜遗忘盒子｜文档读取｜管理">${I.folder}${esc(p.name)}<span class="cnt">${ready && k === 0 ? 1 : 0}</span></button>`).join("") : `<div class="side-empty">还没有项目</div>`}</nav>
       <div style="margin-top:auto"></div>
       ${!S.starterHidden ? `<div class="starter${fx("starter")}"><div class="starter-head">${doneN === 4 ? "已全部完成" : "开始使用"}<span>${doneN}/4</span>${doneN === 4 ? `<button class="icon-btn" data-act="hideStarter" aria-label="收起">${I.close}</button>` : ""}</div>
         <div class="starter-bar"><i style="width:${doneN * 25}%"></i></div>
@@ -642,7 +642,7 @@
   /* ---------- 情境提示（取代说明卡片） ---------- */
   const COACH = [
     { sel: "#searchChip", dir: "up", title: "⌘K 随时检索", text: "一处搜索全部项目记忆、通用记忆与原始记录。" },
-    { sel: "#navProjects", dir: "left", title: "每个项目一份记忆", text: "项目页分「记忆｜原始记录｜遗忘盒子｜管理」。被推翻或过时的结论自动移入遗忘盒子，只读保留，不再干扰检索。" },
+    { sel: "#navProjects", dir: "left", title: "每个项目一份记忆", text: "项目页分「记忆｜原始记录｜遗忘盒子｜文档读取｜管理」。被推翻或过时的结论自动移入遗忘盒子，只读保留，不再干扰检索。" },
     { sel: "#navGlobal", dir: "left", title: "通用记忆与用户画像", text: "跨项目的经验与你的协作偏好，在任何项目的新会话里按需召回。" },
     { sel: "#navSvc", dir: "left", title: "菜单栏海獭", text: "关掉窗口后，Memlane 在菜单栏继续采集与提炼；海獭的表情告诉你一切是否正常。" },
   ];

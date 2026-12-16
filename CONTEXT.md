@@ -15,7 +15,7 @@ _Avoid_: 控制面、控制面服务、记忆网关、服务网关
 **Agent 模型代理**：在选择使用已连接 Coding Agent（不填 API Key）时，将记忆提炼等模型请求转发给本机 Agent 执行的本地 OpenAI 兼容代理服务（`core/gateway/completion` + `kit/agents/bridge`）；直连 Provider / Ollama 时不经过该代理。
 _Avoid_: Agent 整理通道、整理通道、模型通道、补全端点、补全桥
 
-**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（桌面根包、无环子包 `shell`/`settings` 及 `app/api`，项目页五标签「记忆｜原始记录｜文档读取｜遗忘盒子｜管理」）、最小非 Go 区（`core/hooks/assets/pi/` 无状态 TypeScript 扩展与 `web/website/` 静态官网）。工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动，产品运行时为纯 Go 单二进制，无外部解释器或虚拟环境依赖。
+**单一 Go 二进制与三段分层**：`cmd/memlane` 收口 `app` | `daemon` | `hook` | `mcp` | `setup` | `dev`。三段分别为零业务底座 `kit/*`、领域与应用层 `core/*`（含隔离的原生引擎）和 `app/*`（桌面根包、无环子包 `shell`/`settings` 及 `app/api`，项目页五标签「记忆｜原始记录｜遗忘盒子｜文档读取｜管理」）、最小非 Go 区（`core/hooks/assets/pi/` 无状态 TypeScript 扩展与 `web/website/` 静态官网）。工程命令由仅用标准库的独立 Go 工具 `tools/devtool/` 与薄 POSIX sh 包装器驱动，产品运行时为纯 Go 单二进制，无外部解释器或虚拟环境依赖。
 
 **原生日常库**默认位于 `~/.memlane/library-native/memlane.sqlite3`（Unified Schema v31：9 张窄业务表 + 1 张统一 `search_fts` FTS5 虚表，0 视图 / 0 触发器；打开 v30 单库时自动原子无损升级至 v31）。单库使用 `0600` 与 WAL，历史 `~/.memlane/library`、`.local/daily/official-store`、带 Cognee 标记的库及 `<v30` 旧库只读保护，启动拒绝打开。
 
