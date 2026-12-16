@@ -103,6 +103,8 @@ type App struct {
 	QuitAppFn                    func(stopServices bool)
 	RelaunchAppFn                func()
 	OnCheckForUpdatesFn          func()
+	InAppUpdater                 InAppUpdater
+	CurrentVersion               string
 	appearance                   appearanceState
 	desktopPrefs                 desktopPreferencesState
 	updateCheck                  updateCheckState
@@ -169,6 +171,7 @@ func New(c Config, err error) *App {
 	}
 	a.initReading(a.Client)
 	a.initDesktopPreferences()
+	a.initPendingUpdateReceipt()
 	a.loadProjectVisibility()
 	a.initOverview()
 	a.initSearch()

@@ -194,6 +194,8 @@ func (a *App) serviceDualStateBanner(c *ui.Context) {
 }
 
 func (a *App) diskUpdateBanner(c *ui.Context) {
+	a.pendingUpdateFailedBanner(c)
+	a.updateRelaunchConfirmDialog(c)
 	if !a.diskUpdatePending {
 		return
 	}
