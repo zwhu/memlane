@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"io/fs"
 	"maps"
 	"math"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,17 +120,49 @@ func validAsset(path string) bool {
 	return err == nil && info.Mode().IsRegular() && info.Size() > 0
 }
 
-func sha256File(path string) (string, error) {
+func sha256Digest(path string) ([]byte, error) {
 	file, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer file.Close()
 	hash := sha256.New()
 	if _, err := io.Copy(hash, file); err != nil {
+		return nil, err
+	}
+	return hash.Sum(nil), nil
+}
+
+func sha256File(path string) (string, error) {
+	digest, err := sha256Digest(path)
+	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%x", hash.Sum(nil)), nil
+	return fmt.Sprintf("%x", digest), nil
+}
+
+func parseUpdatePublicKey(raw string) (ed25519.PublicKey, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(decoded) != ed25519.PublicKeySize {
+		return nil, errors.New("invalid Ed25519 public key")
+	}
+	return ed25519.PublicKey(decoded), nil
+}
+
+func parseUpdatePrivateKey(raw string) (ed25519.PrivateKey, error) {
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(raw))
+	if err != nil || len(decoded) != ed25519.PrivateKeySize {
+		return nil, errors.New("invalid Ed25519 private key")
+	}
+	return ed25519.PrivateKey(decoded), nil
+}
+
+func validGitHubRepository(repo string) bool {
+	if !repositoryPattern.MatchString(repo) {
+		return false
+	}
+	owner, name, ok := strings.Cut(repo, "/")
+	return ok && owner != "." && owner != ".." && name != "." && name != ".."
 }
 
 func manifestString(object map[string]any, key string) string {
@@ -169,10 +204,27 @@ func loadReleaseManifest(root string) (map[string]string, error) {
 	case minimum != "26.0":
 		return nil, fmt.Errorf("mygo.json macos.minimumSystemVersion expected %q, got %q", "26.0", minimum)
 	}
-	return map[string]string{
+	manifest := map[string]string{
 		"name": cmp.Or(name, "Memlane"), "slug": slug, "version": version,
 		"minimum_system_version": minimum, "signing_identity": cmp.Or(signing, "-"),
-	}, nil
+	}
+	if rawUpdates, present := cfg["updates"]; present {
+		updates, ok := rawUpdates.(map[string]any)
+		if !ok {
+			return nil, errors.New("mygo.json updates must be an object")
+		}
+		publicKey := manifestString(updates, "publicKey")
+		githubRepo := manifestString(updates, "github")
+		if _, err := parseUpdatePublicKey(publicKey); err != nil {
+			return nil, fmt.Errorf("mygo.json updates.publicKey: %w", err)
+		}
+		if !validGitHubRepository(githubRepo) {
+			return nil, fmt.Errorf("mygo.json updates.github must be owner/repo, got %q", githubRepo)
+		}
+		manifest["updates_public_key"] = publicKey
+		manifest["updates_github"] = githubRepo
+	}
+	return manifest, nil
 }
 
 func verifyLicenseSources(root string) ([]string, error) {
@@ -528,9 +580,163 @@ func withWorktreeForRef(repoRoot, commit string, use func(string) error) (err er
 	return use(wt)
 }
 
+type updateManifestFile struct {
+	Version   string             `json:"version"`
+	Notes     string             `json:"notes,omitempty"`
+	Date      string             `json:"date,omitempty"`
+	URL       string             `json:"url"`
+	Size      int64              `json:"size"`
+	Signature string             `json:"signature"`
+	Deltas    []updateDeltaEntry `json:"deltas,omitempty"`
+}
+
+type updateDeltaEntry struct {
+	From      string `json:"from"`
+	URL       string `json:"url"`
+	Size      int64  `json:"size"`
+	Signature string `json:"signature"`
+}
+
+type updateArtifacts struct {
+	manifestPath string
+	archivePath  string
+	deltas       []string
+}
+
+func resolveUpdateSigningKey(repoRoot string, environ []string) (string, error) {
+	if key := strings.TrimSpace(envValue(environ, "MYGO_UPDATER_PRIVATE_KEY")); key != "" {
+		return key, nil
+	}
+	keyPath := filepath.Join(repoRoot, ".local", "update-keys", "mygo-update.key")
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("read local update signing key: %w", err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func verifySigningKeyMatchesPublicKey(privateKeyRaw, publicKeyRaw string) error {
+	priv, err := parseUpdatePrivateKey(privateKeyRaw)
+	if err != nil {
+		return fmt.Errorf("update signing key: %w", err)
+	}
+	pub, err := parseUpdatePublicKey(publicKeyRaw)
+	if err != nil {
+		return fmt.Errorf("updates.publicKey: %w", err)
+	}
+	derived := priv.Public().(ed25519.PublicKey)
+	if !bytes.Equal(derived, pub) {
+		return errors.New("update signing key does not match updates.publicKey in mygo.json")
+	}
+	return nil
+}
+
+func verifySignedUpdateFile(path string, expectedSize int64, signature string, pubKey ed25519.PublicKey) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("update artifact missing: %s: %w", filepath.Base(path), err)
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 {
+		return fmt.Errorf("update artifact is not a non-empty regular file: %s", filepath.Base(path))
+	}
+	if info.Size() != expectedSize {
+		return fmt.Errorf("update artifact %s size=%d != manifest size=%d", filepath.Base(path), info.Size(), expectedSize)
+	}
+	digest, err := sha256Digest(path)
+	if err != nil {
+		return err
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(strings.TrimSpace(signature))
+	if err != nil || len(sigBytes) != ed25519.SignatureSize || !ed25519.Verify(pubKey, digest, sigBytes) {
+		return fmt.Errorf("Ed25519 signature verification failed for %s", filepath.Base(path))
+	}
+	return nil
+}
+
+func verifyUpdateArtifacts(platformDir string, manifest map[string]string, target string) (updateArtifacts, error) {
+	var out updateArtifacts
+	pubKey, err := parseUpdatePublicKey(manifest["updates_public_key"])
+	if err != nil {
+		return out, fmt.Errorf("updates.publicKey: %w", err)
+	}
+	githubRepo := manifest["updates_github"]
+	if !validGitHubRepository(githubRepo) {
+		return out, fmt.Errorf("invalid updates.github: %q", githubRepo)
+	}
+	manifestPath := filepath.Join(platformDir, "update-"+target+".json")
+	if !validAsset(manifestPath) {
+		return out, fmt.Errorf("missing or empty update manifest: %s", manifestPath)
+	}
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return out, err
+	}
+	if _, err := jsonObject(raw); err != nil {
+		return out, fmt.Errorf("invalid update manifest JSON %s: %w", filepath.Base(manifestPath), err)
+	}
+	var parsed updateManifestFile
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return out, fmt.Errorf("decode update manifest %s: %w", filepath.Base(manifestPath), err)
+	}
+	version := manifest["version"]
+	slug := manifest["slug"]
+	if parsed.Version != version {
+		return out, fmt.Errorf("update manifest version=%q != expected %q", parsed.Version, version)
+	}
+	archiveName := fmt.Sprintf("%s-%s-%s.tar.gz", slug, version, target)
+	expectedArchiveURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s",
+		githubRepo, url.PathEscape("v"+version), url.PathEscape(archiveName))
+	if parsed.URL != expectedArchiveURL {
+		return out, fmt.Errorf("update manifest url=%q != expected %q", parsed.URL, expectedArchiveURL)
+	}
+	archivePath := filepath.Join(platformDir, archiveName)
+	if err := verifySignedUpdateFile(archivePath, parsed.Size, parsed.Signature, pubKey); err != nil {
+		return out, err
+	}
+	deltas := make([]string, 0, len(parsed.Deltas))
+	for _, d := range parsed.Deltas {
+		from := strings.TrimSpace(d.From)
+		if from == "" || strings.ContainsAny(from, `/\`) || strings.Contains(from, "..") {
+			return out, fmt.Errorf("invalid delta source version %q", d.From)
+		}
+		deltaName := fmt.Sprintf("%s-%s-to-%s-%s.delta", slug, from, version, target)
+		expectedDeltaURL := fmt.Sprintf("https://github.com/%s/releases/download/%s/%s",
+			githubRepo, url.PathEscape("v"+version), url.PathEscape(deltaName))
+		if d.URL != expectedDeltaURL {
+			return out, fmt.Errorf("delta url=%q != expected %q", d.URL, expectedDeltaURL)
+		}
+		deltaPath := filepath.Join(platformDir, deltaName)
+		if err := verifySignedUpdateFile(deltaPath, d.Size, d.Signature, pubKey); err != nil {
+			return out, err
+		}
+		deltas = append(deltas, deltaPath)
+	}
+	out = updateArtifacts{
+		manifestPath: manifestPath,
+		archivePath:  archivePath,
+		deltas:       deltas,
+	}
+	return out, nil
+}
+
+func cleanupStrayMygoBuildArtifacts(outDir, platformDir string) error {
+	for _, stray := range []string{
+		filepath.Join(platformDir, "install.sh"),
+		filepath.Join(outDir, "SHA256SUMS"),
+	} {
+		if err := os.Remove(stray); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove stray build artifact %s: %w", stray, err)
+		}
+	}
+	return nil
+}
+
 type buildOptions struct {
-	outDir, platform, gitRef                 string
-	skipDMG, skipContractSmoke, dryRun, json bool
+	outDir, platform, gitRef                                       string
+	skipDMG, skipContractSmoke, requireUpdateSigning, dryRun, json bool
 }
 
 func parseBuildOptions(args []string, output io.Writer) (buildOptions, error) {
@@ -542,6 +748,7 @@ func parseBuildOptions(args []string, output io.Writer) (buildOptions, error) {
 	flags.StringVar(&opts.gitRef, "git-ref", "", "Build from a clean detached git worktree at this ref.")
 	flags.BoolVar(&opts.skipDMG, "skip-dmg", false, "Skip DMG creation.")
 	flags.BoolVar(&opts.skipContractSmoke, "skip-contract-smoke", false, "Skip local Level 0 contract smoke.")
+	flags.BoolVar(&opts.requireUpdateSigning, "require-update-signing", false, "Require updates.publicKey and signing key to sign and verify update artifacts.")
 	flags.BoolVar(&opts.dryRun, "dry-run", false, "Validate inputs and print the planned command.")
 	flags.BoolVar(&opts.json, "json", false, "Emit machine-readable JSON.")
 	if err := flags.Parse(args); err != nil {
@@ -555,10 +762,11 @@ func parseBuildOptions(args []string, output io.Writer) (buildOptions, error) {
 }
 
 type buildDeps struct {
-	build  commandRunner
-	verify func([]string) error
-	doctor func(string, string) (map[string]any, error)
-	smoke  func(string, string, string) (int, map[string]any, error)
+	build   commandRunner
+	verify  func([]string) error
+	doctor  func(string, string) (map[string]any, error)
+	smoke   func(string, string, string) (int, map[string]any, error)
+	environ []string
 }
 
 func runBuild(repoRoot string, opts buildOptions, deps buildDeps) (code int, receipt map[string]any, err error) {
@@ -588,6 +796,32 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err != nil {
 		return 1, nil, err
 	}
+	hasUpdates := manifest["updates_public_key"] != ""
+	baseEnv := deps.environ
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	signingKey := ""
+	if hasUpdates || opts.requireUpdateSigning {
+		signingKey, err = resolveUpdateSigningKey(repoRoot, baseEnv)
+		if err != nil {
+			return 1, nil, err
+		}
+	}
+	if opts.requireUpdateSigning {
+		if !hasUpdates {
+			return 1, nil, errors.New("--require-update-signing requires updates.publicKey and updates.github in mygo.json")
+		}
+		if signingKey == "" {
+			return 1, nil, errors.New("--require-update-signing requires MYGO_UPDATER_PRIVATE_KEY or local update signing key")
+		}
+	}
+	updateSigningEnabled := hasUpdates && signingKey != ""
+	if updateSigningEnabled {
+		if err := verifySigningKeyMatchesPublicKey(signingKey, manifest["updates_public_key"]); err != nil {
+			return 1, nil, err
+		}
+	}
 	outDir := opts.outDir
 	if outDir == "" {
 		outDir = filepath.Join(repoRoot, "build", "release-v"+manifest["version"])
@@ -600,7 +834,8 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if !ok {
 		arch = "arm64"
 	}
-	platformDir := filepath.Join(outDir, strings.ReplaceAll(opts.platform, "/", "-"))
+	platformTarget := strings.ReplaceAll(opts.platform, "/", "-")
+	platformDir := filepath.Join(outDir, platformTarget)
 	appPath := filepath.Join(platformDir, manifest["name"]+".app")
 	dmgPath := ""
 	if !opts.skipDMG {
@@ -610,7 +845,7 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if opts.skipDMG {
 		args = append(args, "-skip-dmg")
 	}
-	receipt := map[string]any{"dry_run": opts.dryRun}
+	receipt := map[string]any{"dry_run": opts.dryRun, "update_signing": updateSigningEnabled}
 	if opts.gitRef != "" {
 		receipt["git_ref"], receipt["commit"] = opts.gitRef, commit
 	}
@@ -626,7 +861,11 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 	if err := os.MkdirAll(outDir, 0755); err != nil {
 		return 1, nil, err
 	}
-	if code, err := deps.build(commandIn(buildRoot, args[0], args[1:]...)); err != nil {
+	buildCmd := commandIn(buildRoot, args[0], args[1:]...)
+	if updateSigningEnabled {
+		buildCmd.Env = setEnv(baseEnv, "MYGO_UPDATER_PRIVATE_KEY", signingKey)
+	}
+	if code, err := deps.build(buildCmd); err != nil {
 		return 1, nil, err
 	} else if code != 0 {
 		receipt["status"], receipt["returncode"], receipt["command"] = "build_failed", code, args
@@ -674,16 +913,53 @@ func executeBuild(repoRoot, buildRoot, commit string, opts buildOptions, deps bu
 		}
 		target = dmgPath
 	}
+	var verifiedUpdates updateArtifacts
+	if updateSigningEnabled {
+		verifiedUpdates, err = verifyUpdateArtifacts(platformDir, manifest, platformTarget)
+		if err != nil {
+			return 1, nil, err
+		}
+	}
+	if err := cleanupStrayMygoBuildArtifacts(outDir, platformDir); err != nil {
+		return 1, nil, err
+	}
 	sumsPath, sums, err := writeSHA256Sums(platformDir, []string{target})
 	if err != nil {
 		return 1, nil, err
+	}
+	updateDeltas := verifiedUpdates.deltas
+	if updateDeltas == nil {
+		updateDeltas = []string{}
+	}
+	uploadAssets := make([]string, 0, 3+len(updateDeltas))
+	if dmgPath != "" {
+		uploadAssets = append(uploadAssets, dmgPath)
+	}
+	uploadAssets = append(uploadAssets, sumsPath)
+	if verifiedUpdates.archivePath != "" {
+		uploadAssets = append(uploadAssets, verifiedUpdates.archivePath)
+		uploadAssets = append(uploadAssets, updateDeltas...)
+		uploadAssets = append(uploadAssets, verifiedUpdates.manifestPath)
 	}
 	maps.Copy(receipt, map[string]any{
 		"status": "ok", "app_path": appPath, "dmg_path": dmgPath, "checksums_path": sumsPath,
 		"sha256sums": sums, "info_plist": plist, "bundled_licenses": bundledLicenses,
 		"packaged_cli_doctor": doctor, "contract_smoke": smoke,
+		"update_manifest_path": verifiedUpdates.manifestPath,
+		"update_archive_path":  verifiedUpdates.archivePath,
+		"update_deltas":        updateDeltas,
+		"release_upload_assets": uploadAssets,
 	})
 	maps.Copy(receipt, details)
+	if signingKey != "" {
+		var encoded bytes.Buffer
+		if err := encodeJSON(&encoded, receipt, "", false); err != nil {
+			return 1, nil, err
+		}
+		if strings.Contains(encoded.String(), signingKey) {
+			return 1, nil, errors.New("release receipt leaked update signing key")
+		}
+	}
 	return 0, receipt, nil
 }
 
@@ -722,7 +998,7 @@ func runBuildRelease(args []string) int {
 		_, err := verifiedOutput(exec.Command(args[0], args[1:]...), args[0]+" verify failed")
 		return err
 	}
-	code, result, err := runBuild(root, opts, buildDeps{stream, verify, verifyPackagedCLIDoctor, smoke})
+	code, result, err := runBuild(root, opts, buildDeps{build: stream, verify: verify, doctor: verifyPackagedCLIDoctor, smoke: smoke, environ: os.Environ()})
 	if err != nil {
 		return printError(os.Stderr, 1, err)
 	}
@@ -731,7 +1007,12 @@ func runBuildRelease(args []string) int {
 	}
 	manifest, _ := result["manifest"].(map[string]string)
 	fmt.Printf("Memlane release build [%s]: version=%s\n", result["status"], manifest["version"])
-	for _, item := range []struct{ key, label string }{{"dmg_path", "DMG"}, {"checksums_path", "SHA256SUMS"}} {
+	for _, item := range []struct{ key, label string }{
+		{"dmg_path", "DMG"},
+		{"checksums_path", "SHA256SUMS"},
+		{"update_archive_path", "Update Archive"},
+		{"update_manifest_path", "Update Manifest"},
+	} {
 		if path, _ := result[item.key].(string); path != "" {
 			fmt.Printf("  %s: %s\n", item.label, path)
 		}

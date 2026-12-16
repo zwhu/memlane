@@ -3,7 +3,10 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -172,6 +175,7 @@ func TestPackagedCLIDoctorRejectsTimeoutSlowExecutionAndTempPath(t *testing.T) {
 type repoFixture struct {
 	version, minSystem string
 	undeclared         bool
+	updates            map[string]any
 }
 
 func writeFakeRepo(t *testing.T, root string, fixture repoFixture) {
@@ -182,11 +186,15 @@ func writeFakeRepo(t *testing.T, root string, fixture repoFixture) {
 	if fixture.undeclared {
 		resources = []string{}
 	}
-	putTest(t, filepath.Join(root, "mygo.json"), encodeFixture(t, map[string]any{
+	cfg := map[string]any{
 		"name": "Memlane", "slug": "memlane", "identifier": "io.github.zwhu.memlane", "version": version,
 		"icon": "assets/branding/memlane-icon.png", "main": "./cmd/memlane", "out": "build", "resources": resources,
 		"macos": map[string]string{"minimumSystemVersion": minimum, "signingIdentity": "-"},
-	}))
+	}
+	if fixture.updates != nil {
+		cfg["updates"] = fixture.updates
+	}
+	putTest(t, filepath.Join(root, "mygo.json"), encodeFixture(t, cfg))
 	for _, name := range RequiredLicenseFiles {
 		putTest(t, filepath.Join(root, name), name+" text\n")
 	}
@@ -417,9 +425,209 @@ func TestRealRepoReleaseDryRun(t *testing.T) {
 	root := result(findRepoRoot()).must(t)
 	licenses := result(verifyLicenseSources(root)).must(t)
 	opts := result(parseBuildOptions([]string{"--dry-run", "--json"}, io.Discard)).must(t)
-	code, receipt, err := runBuild(root, opts, buildDeps{})
+	code, receipt, err := runBuild(root, opts, buildDeps{environ: []string{}})
 	must(t, err)
 	requireEqual(t, code, 0)
 	requireEqual(t, receipt["status"], "dry_run")
 	requireEqual(t, receipt["license_files"], licenses)
+	manifest := receipt["manifest"].(map[string]string)
+	requireEqual(t, manifest["updates_github"], "zwhu/memlane")
+	pubKey := result(parseUpdatePublicKey(manifest["updates_public_key"])).must(t)
+	requireEqual(t, len(pubKey), ed25519.PublicKeySize)
+}
+
+func generateTestUpdateKeyPair(t *testing.T) (string, string, ed25519.PrivateKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	must(t, err)
+	return base64.StdEncoding.EncodeToString(pub), base64.StdEncoding.EncodeToString(priv), priv
+}
+
+func signTestPayload(t *testing.T, priv ed25519.PrivateKey, payload []byte) string {
+	t.Helper()
+	digest := sha256.Sum256(payload)
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(priv, digest[:]))
+}
+
+func TestVerifyUpdateArtifactsEd25519PassAndTamperFail(t *testing.T) {
+	t.Parallel()
+	pubB64, _, priv := generateTestUpdateKeyPair(t)
+	otherPubB64, _, _ := generateTestUpdateKeyPair(t)
+	manifest := map[string]string{
+		"slug":               "memlane",
+		"version":            newerVersion,
+		"updates_github":     "zwhu/memlane",
+		"updates_public_key": pubB64,
+	}
+	target := "darwin-arm64"
+	archiveName := "memlane-" + newerVersion + "-" + target + ".tar.gz"
+	deltaName := "memlane-" + fixtureVersion + "-to-" + newerVersion + "-" + target + ".delta"
+	archiveBody := []byte("signed-archive-payload")
+	deltaBody := []byte("signed-delta-payload")
+
+	writeFixtures := func(t *testing.T) (string, string, string, string) {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), target)
+		archivePath := filepath.Join(dir, archiveName)
+		deltaPath := filepath.Join(dir, deltaName)
+		putTest(t, archivePath, string(archiveBody))
+		putTest(t, deltaPath, string(deltaBody))
+		manifestPath := filepath.Join(dir, "update-"+target+".json")
+		putTest(t, manifestPath, encodeFixture(t, updateManifestFile{
+			Version:   newerVersion,
+			URL:       "https://github.com/zwhu/memlane/releases/download/v" + newerVersion + "/" + archiveName,
+			Size:      int64(len(archiveBody)),
+			Signature: signTestPayload(t, priv, archiveBody),
+			Deltas: []updateDeltaEntry{{
+				From:      fixtureVersion,
+				URL:       "https://github.com/zwhu/memlane/releases/download/v" + newerVersion + "/" + deltaName,
+				Size:      int64(len(deltaBody)),
+				Signature: signTestPayload(t, priv, deltaBody),
+			}},
+		}))
+		return dir, manifestPath, archivePath, deltaPath
+	}
+
+	dir, manifestPath, archivePath, deltaPath := writeFixtures(t)
+	verified := result(verifyUpdateArtifacts(dir, manifest, target)).must(t)
+	requireEqual(t, verified.manifestPath, manifestPath)
+	requireEqual(t, verified.archivePath, archivePath)
+	requireEqual(t, verified.deltas, []string{deltaPath})
+
+	// Tampered archive bytes (same size) must fail Ed25519 verification.
+	dir, _, archivePath, _ = writeFixtures(t)
+	tampered := slices.Clone(archiveBody)
+	tampered[0] ^= 0xff
+	putTest(t, archivePath, string(tampered))
+	result(verifyUpdateArtifacts(dir, manifest, target)).fails(t, "Ed25519 signature verification failed")
+
+	// Tampered delta bytes (same size) must fail Ed25519 verification.
+	dir, _, _, deltaPath = writeFixtures(t)
+	tamperedDelta := slices.Clone(deltaBody)
+	tamperedDelta[0] ^= 0xff
+	putTest(t, deltaPath, string(tamperedDelta))
+	result(verifyUpdateArtifacts(dir, manifest, target)).fails(t, "Ed25519 signature verification failed")
+
+	// Wrong public key must fail Ed25519 verification.
+	dir, _, _, _ = writeFixtures(t)
+	wrongKeyManifest := map[string]string{
+		"slug":               "memlane",
+		"version":            newerVersion,
+		"updates_github":     "zwhu/memlane",
+		"updates_public_key": otherPubB64,
+	}
+	result(verifyUpdateArtifacts(dir, wrongKeyManifest, target)).fails(t, "Ed25519 signature verification failed")
+
+	// Size mismatch must fail.
+	dir, _, archivePath, _ = writeFixtures(t)
+	putTest(t, archivePath, string(archiveBody)+"extra")
+	result(verifyUpdateArtifacts(dir, manifest, target)).fails(t, "size=")
+}
+
+func TestExecuteBuildSignedUpdateArtifactsCleanupAndReceipt(t *testing.T) {
+	t.Parallel()
+	pubB64, privB64, priv := generateTestUpdateKeyPair(t)
+	root := t.TempDir()
+	out := filepath.Join(root, "out")
+	platform, executable := prepareBuiltAppFixture(t, root, out)
+	// Overwrite mygo.json with valid updates block.
+	writeFakeRepo(t, root, repoFixture{
+		version: newerVersion,
+		updates: map[string]any{
+			"publicKey": pubB64,
+			"github":    "zwhu/memlane",
+			"deltas":    3,
+		},
+	})
+	// Place signing key in .local/update-keys/mygo-update.key with whitespace to test local fallback.
+	putTest(t, filepath.Join(root, ".local", "update-keys", "mygo-update.key"), "  "+privB64+"\n")
+
+	rawDMG := filepath.Join(platform, "memlane-"+newerVersion+"-arm64.dmg")
+	canonicalDMG := filepath.Join(platform, "Memlane-"+newerVersion+"-arm64.dmg")
+	archiveName := "memlane-" + newerVersion + "-darwin-arm64.tar.gz"
+	archivePath := filepath.Join(platform, archiveName)
+	manifestPath := filepath.Join(platform, "update-darwin-arm64.json")
+	strayInstall := filepath.Join(platform, "install.sh")
+	staleSums := filepath.Join(out, "SHA256SUMS")
+	archiveBody := []byte("fake-signed-archive")
+
+	opts := result(parseBuildOptions([]string{"--out-dir", out, "--require-update-signing", "--skip-contract-smoke", "--json"}, io.Discard)).must(t)
+	code, receipt, err := runBuild(root, opts, buildDeps{
+		environ: []string{},
+		build: func(cmd *exec.Cmd) (int, error) {
+			requireEqual(t, envValue(cmd.Env, "MYGO_UPDATER_PRIVATE_KEY"), privB64)
+			putTest(t, rawDMG, "fake-dmg-bytes")
+			putTest(t, archivePath, string(archiveBody))
+			putTest(t, manifestPath, encodeFixture(t, updateManifestFile{
+				Version:   newerVersion,
+				URL:       "https://github.com/zwhu/memlane/releases/download/v" + newerVersion + "/" + archiveName,
+				Size:      int64(len(archiveBody)),
+				Signature: signTestPayload(t, priv, archiveBody),
+			}))
+			putTest(t, strayInstall, "#!/bin/sh\necho stray\n")
+			putTest(t, staleSums, "deadbeef  memlane-"+newerVersion+"-arm64.dmg\n")
+			return 0, nil
+		},
+		verify: func(args []string) error { return nil },
+		doctor: func(path, version string) (map[string]any, error) {
+			requireEqual(t, path, executable)
+			requireEqual(t, version, newerVersion)
+			return map[string]any{"status": "passed"}, nil
+		},
+	})
+	must(t, err)
+	requireEqual(t, code, 0)
+	requireEqual(t, receipt["status"], "ok")
+	requireEqual(t, receipt["update_signing"], true)
+	requireEqual(t, receipt["update_manifest_path"], manifestPath)
+	requireEqual(t, receipt["update_archive_path"], archivePath)
+	requireEqual(t, receipt["update_deltas"], []string{})
+
+	// Stray artifacts must be deleted.
+	existsTest(t, strayInstall, false)
+	existsTest(t, staleSums, false)
+
+	// SHA256SUMS.txt must stay strictly 2-field DMG-only.
+	sumsPath := filepath.Join(platform, "SHA256SUMS.txt")
+	fields := strings.Fields(readTest(t, sumsPath))
+	requireEqual(t, len(fields), 2)
+	requireEqual(t, fields[1], filepath.Base(canonicalDMG))
+
+	// release_upload_assets must list DMG, SHA256SUMS.txt, archive, and manifest LAST.
+	requireEqual(t, receipt["release_upload_assets"], []string{canonicalDMG, sumsPath, archivePath, manifestPath})
+
+	// Receipt must never contain the private key.
+	encoded := encodeFixture(t, receipt)
+	require(t, !strings.Contains(encoded, privB64), "receipt leaked private key")
+}
+
+func TestHistoricalManifestWithoutUpdatesAndRequireSigningFlag(t *testing.T) {
+	t.Parallel()
+	// Historical mygo.json without updates works when --require-update-signing is false.
+	root := t.TempDir()
+	writeFakeRepo(t, root, repoFixture{version: fixtureVersion})
+	manifest := result(loadReleaseManifest(root)).must(t)
+	requireEqual(t, manifest["updates_public_key"], "")
+	requireEqual(t, manifest["updates_github"], "")
+
+	// --require-update-signing fails when updates block is absent.
+	opts := result(parseBuildOptions([]string{"--dry-run", "--require-update-signing"}, io.Discard)).must(t)
+	_, _, err := runBuild(root, opts, buildDeps{environ: []string{}})
+	requireError(t, err, "--require-update-signing requires updates.publicKey")
+
+	// --require-update-signing fails when updates block exists but signing key is absent.
+	pubB64, _, _ := generateTestUpdateKeyPair(t)
+	writeFakeRepo(t, root, repoFixture{
+		version: fixtureVersion,
+		updates: map[string]any{"publicKey": pubB64, "github": "zwhu/memlane", "deltas": 3},
+	})
+	_, _, err = runBuild(root, opts, buildDeps{environ: []string{}})
+	requireError(t, err, "--require-update-signing requires MYGO_UPDATER_PRIVATE_KEY")
+
+	// Invalid updates.publicKey fails manifest load.
+	writeFakeRepo(t, root, repoFixture{
+		version: fixtureVersion,
+		updates: map[string]any{"publicKey": "not-valid-base64!", "github": "zwhu/memlane"},
+	})
+	result(loadReleaseManifest(root)).fails(t, "updates.publicKey")
 }

@@ -11,5 +11,10 @@
     "minimumSystemVersion": "26.0",
     "signingIdentity": "-"
   },
+  "updates": {
+    "publicKey": "IPskZBcxw6F678KWGGbvaLAe5CMPUKVfVs/90ukPjO4=",
+    "github": "zwhu/memlane",
+    "deltas": 3
+  },
   "linux": { "webview": false }
 }
