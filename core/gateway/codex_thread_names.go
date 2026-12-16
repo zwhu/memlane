@@ -73,7 +73,14 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 	if len(profiles) == 0 {
 		return names
 	}
-	var projects map[string]string
+	home := agents.CurrentUserHomeDir()
+	if len(disc) > 0 && strings.TrimSpace(disc[0].Home) != "" {
+		home = filepath.Clean(strings.TrimSpace(disc[0].Home))
+	}
+	var (
+		projects   map[string]string
+		allowedTCC map[string]bool
+	)
 	for _, profile := range profiles {
 		if search == "" && len(ids[profile[0]]) == 0 {
 			continue
@@ -88,14 +95,20 @@ func codexThreadNames(ctx context.Context, db sqlRead, ids map[string][]string, 
 				return names
 			}
 			projects = make(map[string]string, len(aliases))
+			rawAliases := make([]string, 0, len(aliases))
 			for _, alias := range aliases {
+				rawAliases = append(rawAliases, alias[0])
 				if canon := domain.CanonicalWorkspacePath(alias[0]); canon != "" {
 					projects[canon] = domain.CatalogIdentityKey(alias[1])
 				}
 			}
+			allowedTCC = agents.AllowedTCCFolders(rawAliases, home)
 		}
 		for _, thread := range threads {
 			if hooks.EvaluateCaptureFilter(hooks.CaptureFilterInput{Content: thread.Name}).Blocked {
+				continue
+			}
+			if agents.IsUnmanagedTCCPath(thread.Workspace, home, allowedTCC) {
 				continue
 			}
 			dir := domain.CanonicalWorkspacePath(thread.Workspace)

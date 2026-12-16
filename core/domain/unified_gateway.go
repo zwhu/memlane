@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 func (s *UnifiedStore) GatewayAccess(ctx context.Context, project, dataset, agent string) (EffectiveACL, int, error) {
@@ -735,8 +737,7 @@ func (s *UnifiedStore) ResolveGatewayProject(ctx context.Context, id, workspace,
 }
 
 func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace string) (Project, error) {
-	canon := CanonicalWorkspacePath(workspace)
-	if canon == "" {
+	if !filepath.IsAbs(workspace) || strings.ContainsRune(workspace, 0) {
 		return Project{}, ErrNotFound
 	}
 	type projectRow struct {
@@ -752,6 +753,31 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 	if err != nil {
 		return Project{}, err
 	}
+	if len(rows) == 0 {
+		return Project{}, ErrNotFound
+	}
+	home := agents.CurrentUserHomeDir()
+	rawManaged := make([]string, 0, len(rows)*2)
+	decodedAliases := make([][]string, len(rows))
+	for i, row := range rows {
+		if strings.TrimSpace(row.rootPath) != "" {
+			rawManaged = append(rawManaged, row.rootPath)
+		}
+		var aliases []string
+		if err := json.Unmarshal([]byte(row.aliasesJSON), &aliases); err != nil {
+			return Project{}, fmt.Errorf("decode project aliases: %w", err)
+		}
+		decodedAliases[i] = aliases
+		rawManaged = append(rawManaged, aliases...)
+	}
+	allowedTCC := agents.AllowedTCCFolders(rawManaged, home)
+	if agents.IsUnmanagedTCCPath(workspace, home, allowedTCC) {
+		return Project{}, ErrNotFound
+	}
+	canon := CanonicalWorkspacePath(workspace)
+	if canon == "" || agents.IsUnmanagedTCCPath(canon, home, allowedTCC) {
+		return Project{}, ErrNotFound
+	}
 	byPath := make(map[string]string, len(rows))
 	register := func(raw, projectID string) {
 		if c := CanonicalWorkspacePath(raw); c != "" {
@@ -760,13 +786,9 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 			}
 		}
 	}
-	for _, row := range rows {
+	for i, row := range rows {
 		register(row.rootPath, row.id)
-		var aliases []string
-		if err := json.Unmarshal([]byte(row.aliasesJSON), &aliases); err != nil {
-			return Project{}, fmt.Errorf("decode project aliases: %w", err)
-		}
-		for _, alias := range aliases {
+		for _, alias := range decodedAliases[i] {
 			register(alias, row.id)
 		}
 	}
@@ -787,7 +809,7 @@ func (s *UnifiedStore) matchActiveProjectByPath(ctx context.Context, workspace s
 		}
 		return "", false
 	}
-	if mappedMainPath, _, wtRootCanon, ok := resolveGitWorktree(canon); ok {
+	if mappedMainPath, _, wtRootCanon, ok := resolveGitWorktreeWithTCC(canon, home, allowedTCC); ok {
 		// Inside a verified linked worktree: prefer projects explicitly
 		// registered inside [canon .. wtRootCanon] without climbing past the
 		// worktree root into an enclosing parent repository, then fall back

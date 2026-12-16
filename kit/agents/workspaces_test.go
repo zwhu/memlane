@@ -541,8 +541,12 @@ func TestDiscoverHostWorkspacesFilters(t *testing.T) {
 	paths = append(paths,
 		workspaceTestLink(t, scratch, filepath.Join(opts.Home, "scratch-alias")),
 		workspaceTestLink(t, valid, filepath.Join(opts.Home, "scratch", ".cache", "valid-alias")))
-	nearMatch := workspaceTestDir(t, filepath.Join(opts.Home, "Documents", "CodexExamples"))
+	nearMatch := workspaceTestDir(t, filepath.Join(opts.Home, "LibraryExamples"))
 	paths = append(paths, nearMatch)
+	// On macOS, TCC-protected user folders (~/Documents, ~/Desktop, ~/Downloads)
+	// are excluded from automatic background discovery to avoid unsolicited prompts.
+	docOther := workspaceTestDir(t, filepath.Join(opts.Home, "Documents", "CodexExamples"))
+	paths = append(paths, docOther)
 	workspaceTestClaudeConfig(t, opts.Home, paths...)
 	workspaceTestWant(t, opts, workspaceTestEntry(HostClaudeCode, nearMatch, ""), workspaceTestEntry(HostClaudeCode, valid, ""))
 }

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -450,7 +451,15 @@ func loadActiveHistoryProjects(ctx context.Context, store *domain.Store, request
 	return active, byID, nil
 }
 
-func matchHistoryWorkspaceProject(ctx context.Context, store *domain.Store, activeByID map[string]domain.Project, rawWorkspace string) (domain.Project, bool) {
+func activeProjectsAllowedTCC(activeByID map[string]domain.Project, home string) map[string]bool {
+	var paths []string
+	for _, p := range activeByID {
+		paths = append(paths, p.Aliases...)
+	}
+	return agents.AllowedTCCFolders(paths, home)
+}
+
+func matchHistoryWorkspaceProject(ctx context.Context, store *domain.Store, activeByID map[string]domain.Project, rawWorkspace, home string) (domain.Project, bool) {
 	if store == nil {
 		return domain.Project{}, false
 	}
@@ -459,16 +468,21 @@ func matchHistoryWorkspaceProject(ctx context.Context, store *domain.Store, acti
 		return domain.Project{}, false
 	}
 	clean := filepath.Clean(rawWorkspace)
-	if domain.IsBrokenGitWorktree(clean) {
+	home = cmp.Or(strings.TrimSpace(home), agents.CurrentUserHomeDir())
+	allowedTCC := activeProjectsAllowedTCC(activeByID, home)
+	if agents.IsUnmanagedTCCPath(clean, home, allowedTCC) {
+		return domain.Project{}, false
+	}
+	if domain.IsBrokenGitWorktreeWithTCC(clean, home, allowedTCC) {
 		return domain.Project{}, false
 	}
 	canon := domain.CanonicalWorkspacePath(clean)
-	if canon == "" || domain.IsBrokenGitWorktree(canon) {
+	if canon == "" || agents.IsUnmanagedTCCPath(canon, home, allowedTCC) || domain.IsBrokenGitWorktreeWithTCC(canon, home, allowedTCC) {
 		return domain.Project{}, false
 	}
 	proj, err := store.MatchProjectByPath(ctx, canon)
 	if errors.Is(err, domain.ErrNotFound) {
-		if mappedMain, mainRoot, ok := domain.ResolveGitWorktreeMainPath(canon); ok && !domain.IsBrokenGitWorktree(mainRoot) {
+		if mappedMain, mainRoot, ok := domain.ResolveGitWorktreeMainPathWithTCC(canon, home, allowedTCC); ok && !domain.IsBrokenGitWorktreeWithTCC(mainRoot, home, allowedTCC) {
 			proj, err = store.MatchProjectByPath(ctx, cmp.Or(mappedMain, mainRoot))
 		}
 	}
@@ -490,23 +504,36 @@ func classifyUnmatchedHistoryWorkspace(ctx context.Context, store *domain.Store,
 		return "", false, domain.Project{}, false, false
 	}
 	clean := filepath.Clean(rawWorkspace)
-	if clean == string(filepath.Separator) || domain.IsBrokenGitWorktree(clean) {
+	// Step 0: pure lexical TCC guard (must NOT reject .gemini/.worktrees before
+	// resolveDiscoverableWorkspace so active linked worktrees still map to main repo).
+	if clean == string(filepath.Separator) || wsFilter.IsTCCProtected(clean) {
+		return "", false, domain.Project{}, false, false
+	}
+	home := wsFilter.Home()
+	if domain.IsBrokenGitWorktreeWithTCC(clean, home, nil) {
 		return "", false, domain.Project{}, false, false
 	}
 	if resolved, ok := resolveDiscoverableWorkspace(clean, wsFilter); ok {
-		if proj, matched := matchHistoryWorkspaceProject(ctx, store, activeByID, resolved); matched {
+		if proj, matched := matchHistoryWorkspaceProject(ctx, store, activeByID, resolved, home); matched {
 			return "", true, proj, true, false
 		}
 		return resolved, true, domain.Project{}, false, true
 	}
-	if _, statErr := os.Stat(clean); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := agents.ProbeStat(clean); !errors.Is(statErr, os.ErrNotExist) {
 		return "", false, domain.Project{}, false, false
 	}
 	// Historical transcript referencing a workspace directory that was later deleted from disk:
 	// allow reporting in scan preview (ExistsOnDisk=false) if its deepest existing ancestor is an allowed user directory.
+	normHome := agents.NormalizeLexicalPathForOS(home, runtime.GOOS)
 	ancestor := filepath.Dir(clean)
 	for ancestor != "" && ancestor != string(filepath.Separator) {
-		if info, err := os.Stat(ancestor); err == nil && info.IsDir() {
+		if wsFilter.IsTCCProtected(ancestor) {
+			break
+		}
+		if normHome != "" && strings.EqualFold(agents.NormalizeLexicalPathForOS(ancestor, runtime.GOOS), normHome) {
+			break
+		}
+		if info, err := agents.ProbeStat(ancestor); err == nil && info.IsDir() {
 			if !wsFilter.AllowsDirectory(ancestor) {
 				return "", false, domain.Project{}, false, false
 			}
@@ -1249,7 +1276,7 @@ func ScanHistoryImports(ctx context.Context, opts HistoryImportOptions, req wire
 				src.WorkspacePath = ws
 			}
 		}
-		if proj, ok := matchHistoryWorkspaceProject(ctx, opts.Store, activeByID, ws); ok {
+		if proj, ok := matchHistoryWorkspaceProject(ctx, opts.Store, activeByID, ws, wsFilter.Home()); ok {
 			if len(targetProjects) > 0 && !targetProjects[proj.ID] {
 				continue
 			}
@@ -1689,7 +1716,7 @@ func executeHistoryImportWithEvents(ctx context.Context, opts HistoryImportOptio
 				src.WorkspacePath = ws
 			}
 		}
-		if proj, ok := matchHistoryWorkspaceProject(ctx, opts.Store, activeByID, ws); ok {
+		if proj, ok := matchHistoryWorkspaceProject(ctx, opts.Store, activeByID, ws, wsFilter.Home()); ok {
 			if len(targetProjects) > 0 && !targetProjects[proj.ID] {
 				continue
 			}

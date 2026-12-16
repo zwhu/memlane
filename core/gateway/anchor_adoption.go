@@ -16,6 +16,7 @@ import (
 	"github.com/zwhu/memlane/core/engine"
 	"github.com/zwhu/memlane/core/gateway/tracepolicy"
 	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 // Anchor adoption feedback (C1): after /recall injects memories that name
@@ -316,6 +317,14 @@ func adoptionRelPath(raw string, aliases []string) string {
 	}
 	var rel string
 	if filepath.IsAbs(raw) {
+		if len(aliases) == 0 {
+			return ""
+		}
+		home := agents.CurrentUserHomeDir()
+		allowedTCC := agents.AllowedTCCFolders(aliases, home)
+		if agents.IsUnmanagedTCCPath(raw, home, allowedTCC) {
+			return ""
+		}
 		target := domain.CanonicalWorkspacePath(raw)
 		if target == "" {
 			return ""
@@ -335,7 +344,7 @@ func adoptionRelPath(raw string, aliases []string) string {
 		}
 		rel = matchAliases(target)
 		if rel == "" {
-			if mapped, _, ok := domain.ResolveGitWorktreeMainPath(target); ok {
+			if mapped, _, ok := domain.ResolveGitWorktreeMainPathWithTCC(target, home, allowedTCC); ok {
 				rel = matchAliases(mapped)
 			}
 		}

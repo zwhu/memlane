@@ -279,7 +279,7 @@ func ResolveExistingAncestorSymlinks(dir string) (cleaned, canonical string) {
 	}
 	cleaned = filepath.Clean(dir)
 	for path := cleaned; ; path = filepath.Dir(path) {
-		resolved, err := filepath.EvalSymlinks(path)
+		resolved, err := ProbeEvalSymlinks(path)
 		if err == nil {
 			return cleaned, filepath.Join(resolved, strings.TrimPrefix(cleaned, path))
 		}

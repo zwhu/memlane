@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -52,8 +53,7 @@ func ScanSources(ctx context.Context, opts ScanOptions) ([]SourceFile, error) {
 
 	disc := opts.Discovery
 	if strings.TrimSpace(disc.Home) == "" {
-		home, err := os.UserHomeDir()
-		if err == nil {
+		if home := agents.CurrentUserHomeDir(); home != "" {
 			disc.Home = home
 		}
 	}
@@ -263,6 +263,7 @@ func inspectSourceHeader(filePath string, seenFiles *agents.FileIdentitySet) (So
 }
 
 type workspaceProbeFilter struct {
+	rawHome      string
 	homes        []string
 	temps        []string
 	homeExcluded [][3]string
@@ -271,7 +272,8 @@ type workspaceProbeFilter struct {
 
 func newWorkspaceProbeFilter(home string) workspaceProbeFilter {
 	f := workspaceProbeFilter{
-		homes: pathAliases(home),
+		rawHome: strings.TrimSpace(home),
+		homes:   pathAliases(home),
 	}
 	for _, p := range []string{"/tmp", "/private/tmp", "/var/folders", "/private/var/folders", os.TempDir()} {
 		f.temps = append(f.temps, pathAliases(p)...)
@@ -287,6 +289,18 @@ func newWorkspaceProbeFilter(home string) workspaceProbeFilter {
 	return f
 }
 
+func (f workspaceProbeFilter) isTCCProtected(p string) bool {
+	for _, h := range f.homes {
+		if agents.IsTCCProtectedUserPath(p, h) {
+			return true
+		}
+	}
+	if f.rawHome != "" {
+		return agents.IsTCCProtectedUserPath(p, f.rawHome)
+	}
+	return agents.IsTCCProtectedUserPath(p, "")
+}
+
 func (f workspaceProbeFilter) excludes(rawPath string) bool {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" {
@@ -296,12 +310,18 @@ func (f workspaceProbeFilter) excludes(rawPath string) bool {
 		return true
 	}
 	cleaned := filepath.Clean(trimmed)
+	if f.excludesSingle(cleaned) {
+		return true
+	}
+	// Never probe macOS TCC-protected user folders with EvalSymlinks during
+	// background scanning; keep non-excluded candidates so managed projects under
+	// ~/Documents (etc.) can still match upstream by session ID / project alias.
+	if f.isTCCProtected(cleaned) {
+		return false
+	}
 	_, canonical := agents.ResolveExistingAncestorSymlinks(cleaned)
-	for _, candidate := range []string{cleaned, canonical} {
-		if candidate == "" {
-			continue
-		}
-		if f.excludesSingle(candidate) {
+	if canonical != "" && canonical != cleaned {
+		if f.excludesSingle(canonical) {
 			return true
 		}
 	}
@@ -350,6 +370,9 @@ func (f workspaceProbeFilter) excludesSingle(p string) bool {
 			".ssh", ".gnupg", ".aws", ".kube", ".docker", ".npm", ".cargo", ".rustup", ".nvm", ".pyenv":
 			return true
 		case ".gemini":
+			if f.isTCCProtected(p) {
+				return true
+			}
 			return !isLinkedGitWorktreeDir(p)
 		}
 	}
@@ -358,16 +381,23 @@ func (f workspaceProbeFilter) excludesSingle(p string) bool {
 
 func isLinkedGitWorktreeDir(dir string) bool {
 	gitPath := filepath.Join(dir, ".git")
-	info, err := os.Lstat(gitPath)
+	info, err := agents.ProbeLstat(gitPath)
 	return err == nil && info.Mode().IsRegular()
 }
 
 func pathAliases(p string) []string {
+	return pathAliasesWithTCC(p, "")
+}
+
+func pathAliasesWithTCC(p, home string) []string {
 	p = strings.TrimSpace(p)
 	if p == "" || !filepath.IsAbs(p) {
 		return nil
 	}
 	cleaned := filepath.Clean(p)
+	if home != "" && agents.IsTCCProtectedUserPath(cleaned, home) {
+		return []string{cleaned}
+	}
 	_, canon := agents.ResolveExistingAncestorSymlinks(cleaned)
 	if canon != "" && canon != cleaned {
 		return []string{cleaned, canon}
@@ -377,6 +407,22 @@ func pathAliases(p string) []string {
 
 func relUnderRoot(root, target string) (string, bool) {
 	if root == "" || target == "" {
+		return "", false
+	}
+	if runtime.GOOS == "darwin" {
+		normRoot := agents.NormalizeLexicalPathForOS(root, runtime.GOOS)
+		normTarget := agents.NormalizeLexicalPathForOS(target, runtime.GOOS)
+		if normRoot != "" && normTarget != "" {
+			root, target = normRoot, normTarget
+		}
+		if strings.EqualFold(root, target) {
+			return "", true
+		}
+		sep := string(filepath.Separator)
+		prefix := strings.TrimSuffix(root, sep)
+		if len(target) > len(prefix) && target[len(prefix)] == filepath.Separator && strings.EqualFold(target[:len(prefix)], prefix) {
+			return strings.TrimPrefix(target[len(prefix):], sep), true
+		}
 		return "", false
 	}
 	if root == target {

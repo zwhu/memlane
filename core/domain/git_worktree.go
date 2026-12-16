@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const maxGitWorktreeMetaBytes = 4096
@@ -18,7 +20,15 @@ const maxGitWorktreeMetaBytes = 4096
 // a forged or self-signed .git metadata pair cannot gain access to another
 // project's memories.
 func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepoRoot string, ok bool) {
-	mappedMainPath, mainRepoRoot, _, ok = resolveGitWorktree(rawPath)
+	return ResolveGitWorktreeMainPathWithTCC(rawPath, agents.CurrentUserHomeDir(), nil)
+}
+
+// ResolveGitWorktreeMainPathWithTCC resolves a linked Git worktree path while
+// blocking filesystem probes into macOS TCC-protected user folders not present
+// in allowedTCC (both for rawPath itself and for gitdir/commondir targets read
+// from a worktree's .git metadata file).
+func ResolveGitWorktreeMainPathWithTCC(rawPath, home string, allowedTCC map[string]bool) (mappedMainPath string, mainRepoRoot string, ok bool) {
+	mappedMainPath, mainRepoRoot, _, ok = resolveGitWorktreeWithTCC(rawPath, home, allowedTCC)
 	return mappedMainPath, mainRepoRoot, ok
 }
 
@@ -33,15 +43,26 @@ func ResolveGitWorktreeMainPath(rawPath string) (mappedMainPath string, mainRepo
 // directories, and valid git submodules (whose .git file points to an existing
 // .git/modules/* directory) all return false.
 func IsBrokenGitWorktree(rawPath string) bool {
+	return IsBrokenGitWorktreeWithTCC(rawPath, agents.CurrentUserHomeDir(), nil)
+}
+
+// IsBrokenGitWorktreeWithTCC is the TCC-aware variant of IsBrokenGitWorktree.
+func IsBrokenGitWorktreeWithTCC(rawPath, home string, allowedTCC map[string]bool) bool {
+	if agents.IsUnmanagedTCCPath(rawPath, home, allowedTCC) {
+		return false
+	}
 	canon := CanonicalWorkspacePath(rawPath)
-	if canon == "" {
+	if canon == "" || agents.IsUnmanagedTCCPath(canon, home, allowedTCC) {
 		return false
 	}
 
 	var wtRoot, wtDotGit string
 	for dir := canon; ; dir = filepath.Dir(dir) {
+		if agents.IsUnmanagedTCCPath(dir, home, allowedTCC) {
+			return false
+		}
 		dotGit := filepath.Join(dir, ".git")
-		info, err := os.Lstat(dotGit)
+		info, err := agents.ProbeLstat(dotGit)
 		if err == nil {
 			if info.IsDir() || !info.Mode().IsRegular() {
 				return false
@@ -72,14 +93,17 @@ func IsBrokenGitWorktree(rawPath string) bool {
 		gitDirRaw = filepath.Join(wtRoot, gitDirRaw)
 	}
 	gitDirClean := filepath.Clean(gitDirRaw)
+	if agents.IsUnmanagedTCCPath(gitDirClean, home, allowedTCC) {
+		return false
+	}
 
 	// Valid active linked worktrees pass the bidirectional handshake and are not broken.
-	if _, _, _, valid := resolveGitWorktree(wtRoot); valid {
+	if _, _, _, valid := resolveGitWorktreeWithTCC(wtRoot, home, allowedTCC); valid {
 		return false
 	}
 
 	// Dangling gitdir target (e.g. pruned worktree or deleted main repository).
-	info, err := os.Stat(gitDirClean)
+	info, err := agents.ProbeStat(gitDirClean)
 	if err != nil || !info.IsDir() {
 		return true
 	}
@@ -89,7 +113,7 @@ func IsBrokenGitWorktree(rawPath string) bool {
 	if isGitWorktreesMetaPath(gitDirClean) {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(gitDirClean); err == nil && isGitWorktreesMetaPath(resolved) {
+	if resolved, err := agents.ProbeEvalSymlinks(gitDirClean); err == nil && isGitWorktreesMetaPath(resolved) {
 		return true
 	}
 	return false
@@ -106,15 +130,25 @@ func isGitWorktreesMetaPath(path string) bool {
 }
 
 func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCanon string, ok bool) {
+	return resolveGitWorktreeWithTCC(rawPath, agents.CurrentUserHomeDir(), nil)
+}
+
+func resolveGitWorktreeWithTCC(rawPath, home string, allowedTCC map[string]bool) (mappedMainPath, mainRepoRoot, wtRootCanon string, ok bool) {
+	if agents.IsUnmanagedTCCPath(rawPath, home, allowedTCC) {
+		return "", "", "", false
+	}
 	canon := CanonicalWorkspacePath(rawPath)
-	if canon == "" {
+	if canon == "" || agents.IsUnmanagedTCCPath(canon, home, allowedTCC) {
 		return "", "", "", false
 	}
 
 	var wtRoot, wtDotGit string
 	for dir := canon; ; dir = filepath.Dir(dir) {
+		if agents.IsUnmanagedTCCPath(dir, home, allowedTCC) {
+			return "", "", "", false
+		}
 		dotGit := filepath.Join(dir, ".git")
-		info, err := os.Lstat(dotGit)
+		info, err := agents.ProbeLstat(dotGit)
 		if err == nil {
 			if info.IsDir() {
 				// Already inside a normal main repository, not a linked worktree.
@@ -148,11 +182,14 @@ func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCan
 	if !filepath.IsAbs(gitDirRaw) {
 		gitDirRaw = filepath.Join(wtRoot, gitDirRaw)
 	}
-	canonGitDir := CanonicalWorkspacePath(gitDirRaw)
-	if canonGitDir == "" {
+	if agents.IsUnmanagedTCCPath(gitDirRaw, home, allowedTCC) {
 		return "", "", "", false
 	}
-	if info, err := os.Stat(canonGitDir); err != nil || !info.IsDir() {
+	canonGitDir := CanonicalWorkspacePath(gitDirRaw)
+	if canonGitDir == "" || agents.IsUnmanagedTCCPath(canonGitDir, home, allowedTCC) {
+		return "", "", "", false
+	}
+	if info, err := agents.ProbeStat(canonGitDir); err != nil || !info.IsDir() {
 		return "", "", "", false
 	}
 
@@ -169,12 +206,15 @@ func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCan
 	if !filepath.IsAbs(backPtr) {
 		backPtr = filepath.Join(canonGitDir, backPtr)
 	}
+	if agents.IsUnmanagedTCCPath(backPtr, home, allowedTCC) {
+		return "", "", "", false
+	}
 	canonBackPtr := CanonicalWorkspacePath(backPtr)
 	canonWtDotGit := CanonicalWorkspacePath(wtDotGit)
 	if canonBackPtr == "" || canonWtDotGit == "" || canonBackPtr != canonWtDotGit {
 		return "", "", "", false
 	}
-	backTargetInfo, err := os.Lstat(backPtr)
+	backTargetInfo, err := agents.ProbeLstat(backPtr)
 	if err != nil || !backTargetInfo.Mode().IsRegular() || !os.SameFile(wtDotGitInfo, backTargetInfo) {
 		return "", "", "", false
 	}
@@ -191,14 +231,17 @@ func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCan
 	if !filepath.IsAbs(commonDir) {
 		commonDir = filepath.Join(canonGitDir, commonDir)
 	}
+	if agents.IsUnmanagedTCCPath(commonDir, home, allowedTCC) {
+		return "", "", "", false
+	}
 	canonCommonGitDir := CanonicalWorkspacePath(commonDir)
-	if canonCommonGitDir == "" || filepath.Base(canonCommonGitDir) != ".git" {
+	if canonCommonGitDir == "" || filepath.Base(canonCommonGitDir) != ".git" || agents.IsUnmanagedTCCPath(canonCommonGitDir, home, allowedTCC) {
 		return "", "", "", false
 	}
-	if info, err := os.Stat(canonCommonGitDir); err != nil || !info.IsDir() {
+	if info, err := agents.ProbeStat(canonCommonGitDir); err != nil || !info.IsDir() {
 		return "", "", "", false
 	}
-	if headInfo, err := os.Stat(filepath.Join(canonCommonGitDir, "HEAD")); err != nil || headInfo.IsDir() {
+	if headInfo, err := agents.ProbeStat(filepath.Join(canonCommonGitDir, "HEAD")); err != nil || headInfo.IsDir() {
 		return "", "", "", false
 	}
 
@@ -213,15 +256,15 @@ func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCan
 	if wtEntryName == "" || wtEntryName == "." || wtEntryName == ".." {
 		return "", "", "", false
 	}
-	if wtParentInfo, err := os.Lstat(worktreesDir); err != nil || !wtParentInfo.IsDir() || wtParentInfo.Mode()&os.ModeSymlink != 0 {
+	if wtParentInfo, err := agents.ProbeLstat(worktreesDir); err != nil || !wtParentInfo.IsDir() || wtParentInfo.Mode()&os.ModeSymlink != 0 {
 		return "", "", "", false
 	}
-	if wtEntryInfo, err := os.Lstat(filepath.Join(worktreesDir, wtEntryName)); err != nil || !wtEntryInfo.IsDir() || wtEntryInfo.Mode()&os.ModeSymlink != 0 {
+	if wtEntryInfo, err := agents.ProbeLstat(filepath.Join(worktreesDir, wtEntryName)); err != nil || !wtEntryInfo.IsDir() || wtEntryInfo.Mode()&os.ModeSymlink != 0 {
 		return "", "", "", false
 	}
 
 	mainRepoRoot = filepath.Dir(canonCommonGitDir)
-	if mainRepoRoot == "" || filepath.Dir(mainRepoRoot) == mainRepoRoot {
+	if mainRepoRoot == "" || filepath.Dir(mainRepoRoot) == mainRepoRoot || agents.IsUnmanagedTCCPath(mainRepoRoot, home, allowedTCC) {
 		return "", "", "", false
 	}
 
@@ -240,7 +283,7 @@ func resolveGitWorktree(rawPath string) (mappedMainPath, mainRepoRoot, wtRootCan
 }
 
 func readRegularGitMetaFile(path string) (string, os.FileInfo, bool) {
-	linfo, err := os.Lstat(path)
+	linfo, err := agents.ProbeLstat(path)
 	if err != nil || !linfo.Mode().IsRegular() || linfo.Size() <= 0 || linfo.Size() > maxGitWorktreeMetaBytes {
 		return "", nil, false
 	}

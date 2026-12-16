@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"path/filepath"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 type DiscoveredWorkspace struct {
@@ -35,7 +37,7 @@ func workspacePaths(path string) []string {
 		return nil
 	}
 	clean := filepath.Clean(path)
-	if resolved, err := filepath.EvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
+	if resolved, err := agents.ProbeEvalSymlinks(clean); err == nil && filepath.IsAbs(resolved) {
 		if resolved = filepath.Clean(resolved); resolved != clean {
 			return []string{clean, resolved}
 		}
@@ -58,7 +60,15 @@ func canonicalAliasRoots(paths []string) []string {
 }
 
 func workspaceCoveredByRoots(candidate string, roots []string) bool {
+	home := agents.CurrentUserHomeDir()
+	allowedTCC := agents.AllowedTCCFolders(roots, home)
+	if agents.IsUnmanagedTCCPath(candidate, home, allowedTCC) {
+		return false
+	}
 	covered := func(target string) bool {
+		if agents.IsUnmanagedTCCPath(target, home, allowedTCC) {
+			return false
+		}
 		for _, path := range workspacePaths(target) {
 			for _, root := range roots {
 				if pathEqualOrDescendant(path, root) {
@@ -71,7 +81,7 @@ func workspaceCoveredByRoots(candidate string, roots []string) bool {
 	if covered(candidate) {
 		return true
 	}
-	if mapped, _, ok := ResolveGitWorktreeMainPath(candidate); ok {
+	if mapped, _, ok := ResolveGitWorktreeMainPathWithTCC(candidate, home, allowedTCC); ok {
 		return covered(mapped)
 	}
 	return false

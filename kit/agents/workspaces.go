@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -89,7 +90,7 @@ func DiscoverHostWorkspacesForProfiles(ctx context.Context, opts DiscoveryOption
 		if ctx.Err() != nil {
 			return nil
 		}
-		info, err := os.Stat(workspace.Path)
+		info, err := ProbeStat(workspace.Path)
 		if err == nil && info.IsDir() && identities.Add(info) {
 			result = append(result, workspace)
 		}
@@ -702,11 +703,11 @@ type WorkspacePathFilter struct {
 }
 
 // NewWorkspacePathFilter constructs a WorkspacePathFilter rooted at home.
-// When home is empty, os.UserHomeDir is used.
+// When home is empty, CurrentUserHomeDir is used.
 func NewWorkspacePathFilter(home string) WorkspacePathFilter {
 	home = strings.TrimSpace(home)
 	if home == "" {
-		home, _ = os.UserHomeDir()
+		home = CurrentUserHomeDir()
 	}
 	return newWorkspacePathFilter(home)
 }
@@ -723,6 +724,51 @@ func newWorkspacePathFilter(home string) WorkspacePathFilter {
 		})
 	}
 	return filter
+}
+
+// Home returns the primary home directory configured on this filter.
+func (filter WorkspacePathFilter) Home() string {
+	if len(filter.home) > 0 && filter.home[0] != "" {
+		return filter.home[0]
+	}
+	return CurrentUserHomeDir()
+}
+
+// IsTCCProtected reports whether raw falls inside a macOS TCC-protected user
+// folder (~/Documents, ~/Desktop, ~/Downloads, or ~/Library/Mobile Documents)
+// relative to this filter's home directory, using purely lexical checks (zero I/O).
+func (filter WorkspacePathFilter) IsTCCProtected(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if !filepath.IsAbs(raw) || strings.IndexByte(raw, 0) >= 0 {
+		return false
+	}
+	cleaned := filepath.Clean(raw)
+	for _, home := range filter.home {
+		if IsTCCProtectedUserPath(cleaned, home) {
+			return true
+		}
+	}
+	if len(filter.home) == 0 {
+		return IsTCCProtectedUserPath(cleaned, "")
+	}
+	return false
+}
+
+// RejectsLexically reports whether raw is rejected purely lexically (zero I/O):
+// non-absolute/NUL paths, macOS TCC-protected user folders, host-internal,
+// system, credential, or temporary directories.
+func (filter WorkspacePathFilter) RejectsLexically(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if !filepath.IsAbs(raw) || strings.IndexByte(raw, 0) >= 0 {
+		return true
+	}
+	cleaned := filepath.Clean(raw)
+	if filter.IsTCCProtected(cleaned) || filter.excludedLexical(cleaned) {
+		return true
+	}
+	inTemp := workspaceUnderAnyLexical(cleaned, filter.temp)
+	inTempHome := filter.homeInTemp && workspaceUnderAnyLexical(cleaned, filter.home)
+	return inTemp && !inTempHome
 }
 
 // AllowsDirectory reports whether raw is an existing absolute directory that
@@ -822,17 +868,39 @@ func sameWorkspaceDirectory(a, b string) bool {
 	return err == nil && os.SameFile(first, second)
 }
 
+func workspaceRelativePathLexical(root, path string) (string, bool) {
+	if runtime.GOOS == "darwin" {
+		normRoot := normalizeLexicalPathForTCC(root, runtime.GOOS)
+		normPath := normalizeLexicalPathForTCC(path, runtime.GOOS)
+		if normRoot != "" && normPath != "" {
+			return lexicalRelativeUnderRoot(normRoot, normPath, true)
+		}
+	}
+	return lexicalRelativeUnderRoot(root, path, runtime.GOOS == "darwin")
+}
+
+func workspaceUnderAnyLexical(path string, roots []string) bool {
+	return slices.ContainsFunc(roots, func(root string) bool {
+		_, under := workspaceRelativePathLexical(root, path)
+		return under
+	})
+}
+
 func (filter WorkspacePathFilter) allowedDirectory(path string) (string, bool) {
-	if !isDirectory(path) {
+	if filter.RejectsLexically(path) {
 		return "", false
 	}
-	canonical, err := filepath.EvalSymlinks(path)
-	if err != nil || filter.excluded(path) || filter.excluded(canonical) {
+	info, err := ProbeStat(path)
+	if err != nil || !info.IsDir() {
 		return "", false
 	}
-	inTemp := workspaceUnderAny(path, filter.temp) || workspaceUnderAny(canonical, filter.temp)
+	canonical, err := ProbeEvalSymlinks(path)
+	if err != nil || filter.RejectsLexically(canonical) || filter.excluded(path) || filter.excluded(canonical) {
+		return "", false
+	}
+	inTemp := workspaceUnderAnyLexical(path, filter.temp) || workspaceUnderAnyLexical(canonical, filter.temp)
 	// A home rooted in a temp directory exempts only paths that stay inside it.
-	inTempHome := filter.homeInTemp && workspaceUnderAny(path, filter.home) && workspaceUnderAny(canonical, filter.home)
+	inTempHome := filter.homeInTemp && workspaceUnderAnyLexical(path, filter.home) && workspaceUnderAnyLexical(canonical, filter.home)
 	return canonical, !inTemp || inTempHome
 }
 
@@ -841,9 +909,49 @@ var workspaceSystemRoots = []string{
 	"/dev", "/proc", "/sys", "/opt/homebrew",
 }
 
-func (filter WorkspacePathFilter) excluded(path string) bool {
+func (filter WorkspacePathFilter) excludedLexical(path string) bool {
 	if path == string(filepath.Separator) {
 		return true
+	}
+	relative := path
+	for i, home := range filter.home {
+		if child, underHome := workspaceRelativePathLexical(home, path); underHome {
+			if child == "" || workspaceUnderAnyLexical(path, filter.homeExcluded[i][:]) {
+				return true
+			}
+			relative = child
+			break
+		}
+	}
+	if workspaceUnderAnyLexical(path, workspaceSystemRoots) {
+		return true
+	}
+	if _, underPrivateVar := workspaceRelativePathLexical("/private/var", path); underPrivateVar && !(filter.homeInTemp && relative != path) {
+		return true
+	}
+	for _, segment := range splitPath(relative) {
+		blocked := strings.ToLower(segment)
+		switch blocked {
+		case ".local", ".cache", ".trash", ".memlane", ".codex", ".claude", ".trae", ".trae-cn",
+			".pi", ".gemini", ".cursor", ".opencode", "node_modules", ".worktrees", "worktrees",
+			".ssh", ".gnupg", ".aws", ".kube", ".docker", ".npm", ".cargo", ".rustup", ".nvm", ".pyenv":
+			if blocked == ".trash" {
+				blocked = ".Trash"
+			}
+			if segment == blocked || runtime.GOOS == "darwin" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (filter WorkspacePathFilter) excluded(path string) bool {
+	if filter.excludedLexical(path) {
+		return true
+	}
+	if runtime.GOOS == "darwin" {
+		return false
 	}
 	relative := path
 	parent := string(filepath.Separator)
@@ -856,12 +964,6 @@ func (filter WorkspacePathFilter) excluded(path string) bool {
 			parent = home
 			break
 		}
-	}
-	if workspaceUnderAny(path, workspaceSystemRoots) {
-		return true
-	}
-	if _, underPrivateVar := workspaceRelativePath("/private/var", path); underPrivateVar && !(filter.homeInTemp && relative != path) {
-		return true
 	}
 	for _, segment := range splitPath(relative) {
 		dir := filepath.Join(parent, segment)
@@ -885,12 +987,16 @@ func (filter WorkspacePathFilter) excluded(path string) bool {
 func (filter WorkspacePathFilter) repoRoot(path string) string {
 	for {
 		parent := filepath.Dir(path)
-		if parent == path || slices.ContainsFunc(filter.home, func(home string) bool {
+		if parent == path || filter.IsTCCProtected(path) || slices.ContainsFunc(filter.home, func(home string) bool {
+			if runtime.GOOS == "darwin" {
+				rel, ok := workspaceRelativePathLexical(home, path)
+				return ok && rel == ""
+			}
 			return strings.EqualFold(home, path) && sameWorkspaceDirectory(home, path)
 		}) {
 			return ""
 		}
-		if _, err := os.Lstat(filepath.Join(path, ".git")); err == nil {
+		if _, err := ProbeLstat(filepath.Join(path, ".git")); err == nil {
 			return path
 		}
 		path = parent

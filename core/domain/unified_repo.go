@@ -6,9 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 const (
@@ -92,16 +93,11 @@ func CanonicalWorkspacePath(raw string) string {
 	if !filepath.IsAbs(raw) || strings.ContainsRune(raw, 0) {
 		return ""
 	}
-	cleaned := filepath.Clean(raw)
-	for path := cleaned; ; path = filepath.Dir(path) {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil && filepath.IsAbs(resolved) {
-			return filepath.Clean(filepath.Join(resolved, strings.TrimPrefix(cleaned, path)))
-		}
-		if !errors.Is(err, os.ErrNotExist) || filepath.Dir(path) == path {
-			return cleaned
-		}
+	_, canonical := agents.ResolveExistingAncestorSymlinks(raw)
+	if canonical == "" || !filepath.IsAbs(canonical) {
+		return ""
 	}
+	return filepath.Clean(canonical)
 }
 
 func normalizeProjectAliases(aliases []string) ([]string, error) {

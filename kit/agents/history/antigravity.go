@@ -82,7 +82,8 @@ func scanAntigravityProfile(
 		if err != nil {
 			continue
 		}
-		summaries := readAntigravitySummaryIndex(ctx, agyDir)
+		home := cmp.Or(wsFilter.rawHome, agents.CurrentUserHomeDir())
+		summaries := readAntigravitySummaryIndex(ctx, agyDir, home)
 
 		for _, entry := range entries {
 			if err := ctx.Err(); err != nil {
@@ -117,7 +118,7 @@ func scanAntigravityProfile(
 				}
 			}
 
-			hdr := parseAntigravityHeader(head, agyDir, brainRoot, convID, summary, summaries)
+			hdr := parseAntigravityHeader(head, agyDir, brainRoot, convID, summary, summaries, home)
 			if !includeSubagent && isNonBTWSubagent(hdr.ParentSessionID, hdr.SubagentRole) {
 				continue
 			}
@@ -155,7 +156,7 @@ func resolveAntigravityDataDirs(profileDir string) []string {
 	return candidates
 }
 
-func readAntigravitySummaryIndex(ctx context.Context, agyDir string) map[string]agySummaryRow {
+func readAntigravitySummaryIndex(ctx context.Context, agyDir, home string) map[string]agySummaryRow {
 	dbPath := filepath.Join(agyDir, "conversation_summaries.db")
 	if verifyNoSymlinkBetween(agyDir, dbPath) != nil {
 		return nil
@@ -198,7 +199,7 @@ func readAntigravitySummaryIndex(ctx context.Context, agyDir string) map[string]
 			if id == "" {
 				continue
 			}
-			wsSingle, wsCandidates := parseAntigravityWorkspaceURIs(urisRaw)
+			wsSingle, wsCandidates := parseAntigravityWorkspaceURIs(urisRaw, home)
 			ignored := strings.HasPrefix(strings.TrimSpace(preview), "请整理并导出你关于我的全部已保存记忆")
 			index[id] = agySummaryRow{
 				ID:                  id,
@@ -237,7 +238,7 @@ func sqliteTableColumns(ctx context.Context, db *sql.DB, table string) ([]string
 	return cols, rows.Err()
 }
 
-func parseAntigravityWorkspaceURIs(raw string) (string, []string) {
+func parseAntigravityWorkspaceURIs(raw, home string) (string, []string) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", nil
@@ -257,8 +258,11 @@ func parseAntigravityWorkspaceURIs(raw string) (string, []string) {
 		if p == "" {
 			continue
 		}
-		_, canon := agents.ResolveExistingAncestorSymlinks(p)
-		canon = cmp.Or(canon, p)
+		canon := p
+		if !agents.IsTCCProtectedUserPath(p, home) {
+			_, resolved := agents.ResolveExistingAncestorSymlinks(p)
+			canon = cmp.Or(resolved, p)
+		}
 		if !slices.Contains(uniqueCanon, canon) {
 			uniqueCanon = append(uniqueCanon, canon)
 			uniqueRaw = append(uniqueRaw, p)
@@ -306,6 +310,7 @@ func parseAntigravityHeader(
 	agyDir, brainRoot, convID string,
 	summary agySummaryRow,
 	allSummaries map[string]agySummaryRow,
+	home string,
 ) antigravityHeaderInfo {
 	sessionID := normalizeAntigravitySessionID(convID)
 	out := antigravityHeaderInfo{
@@ -397,14 +402,14 @@ func parseAntigravityHeader(
 	}
 
 	if out.WorkspacePath == "" && len(summary.WorkspaceCandidates) > 1 && metadataWorkspace != "" {
-		out.WorkspacePath = disambiguateAntigravityMultiRoot(metadataWorkspace, summary.WorkspaceCandidates)
+		out.WorkspacePath = disambiguateAntigravityMultiRoot(metadataWorkspace, summary.WorkspaceCandidates, home)
 	}
 	if out.WorkspacePath == "" && len(summary.WorkspaceCandidates) == 0 && metadataWorkspace != "" {
 		out.WorkspacePath = metadataWorkspace
 	}
 
-	if isAntigravityInternalWorktreePath(out.WorkspacePath, agyDir) || out.WorkspacePath == "" {
-		if inherited := inheritAntigravityParentWorkspace(agyDir, cmp.Or(parentUUID, summary.ParentID), allSummaries); inherited != "" {
+	if isAntigravityInternalWorktreePath(out.WorkspacePath, agyDir, home) || out.WorkspacePath == "" {
+		if inherited := inheritAntigravityParentWorkspace(agyDir, cmp.Or(parentUUID, summary.ParentID), allSummaries, home); inherited != "" {
 			out.WorkspacePath = inherited
 		}
 	}
@@ -414,12 +419,18 @@ func parseAntigravityHeader(
 	return out
 }
 
-func isAntigravityInternalWorktreePath(wsPath, agyDir string) bool {
+func isAntigravityInternalWorktreePath(wsPath, agyDir, home string) bool {
 	if wsPath == "" || agyDir == "" {
 		return false
 	}
-	wtRoots := pathAliases(filepath.Join(filepath.Clean(agyDir), "worktrees"))
-	for _, candidate := range pathAliases(wsPath) {
+	wtDir := filepath.Join(filepath.Clean(agyDir), "worktrees")
+	wtRoots := pathAliasesWithTCC(wtDir, home)
+	wsTCC := agents.TCCProtectedFolderKind(wsPath, home)
+	agyTCC := agents.TCCProtectedFolderKind(wtDir, home)
+	if wsTCC != "" && wsTCC != agyTCC {
+		return pathUnderAny(filepath.Clean(wsPath), wtRoots)
+	}
+	for _, candidate := range pathAliasesWithTCC(wsPath, home) {
 		if pathUnderAny(candidate, wtRoots) {
 			return true
 		}
@@ -427,7 +438,7 @@ func isAntigravityInternalWorktreePath(wsPath, agyDir string) bool {
 	return false
 }
 
-func inheritAntigravityParentWorkspace(agyDir, startParentID string, summaries map[string]agySummaryRow) string {
+func inheritAntigravityParentWorkspace(agyDir, startParentID string, summaries map[string]agySummaryRow, home string) string {
 	if len(summaries) == 0 || startParentID == "" {
 		return ""
 	}
@@ -442,7 +453,7 @@ func inheritAntigravityParentWorkspace(agyDir, startParentID string, summaries m
 		if !ok {
 			return ""
 		}
-		if row.WorkspacePath != "" && !isAntigravityInternalWorktreePath(row.WorkspacePath, agyDir) {
+		if row.WorkspacePath != "" && !isAntigravityInternalWorktreePath(row.WorkspacePath, agyDir, home) {
 			return row.WorkspacePath
 		}
 		cur = strings.TrimPrefix(strings.TrimSpace(row.ParentID), "antigravity-")
@@ -473,17 +484,23 @@ func isParentSummaryIgnored(startParentID string, summaries map[string]agySummar
 	return false
 }
 
-func disambiguateAntigravityMultiRoot(cwd string, roots []string) string {
+func disambiguateAntigravityMultiRoot(cwd string, roots []string, home string) string {
 	cleanCWD := cleanAbsPath(cwd)
 	if cleanCWD == "" {
 		return ""
 	}
-	_, canonCWD := agents.ResolveExistingAncestorSymlinks(cleanCWD)
-	canonCWD = cmp.Or(canonCWD, cleanCWD)
+	canonCWD := cleanCWD
+	if !agents.IsTCCProtectedUserPath(cleanCWD, home) {
+		_, resolved := agents.ResolveExistingAncestorSymlinks(cleanCWD)
+		canonCWD = cmp.Or(resolved, cleanCWD)
+	}
 	matchedRoot := ""
 	for _, root := range roots {
-		_, canonRoot := agents.ResolveExistingAncestorSymlinks(root)
-		canonRoot = cmp.Or(canonRoot, root)
+		canonRoot := root
+		if !agents.IsTCCProtectedUserPath(root, home) {
+			_, resolved := agents.ResolveExistingAncestorSymlinks(root)
+			canonRoot = cmp.Or(resolved, root)
+		}
 		if _, under := relUnderRoot(canonRoot, canonCWD); !under {
 			continue
 		}
@@ -1060,6 +1077,7 @@ func parseAntigravityStream(st *streamState) error {
 	if !pathOK {
 		convID = unprefixedAntigravityConvID(cmp.Or(st.src.SessionIDHint, stemSessionID(st.src.SourcePath)))
 	}
+	home := agents.CurrentUserHomeDir()
 	var hdr antigravityHeaderInfo
 	if st.src.SessionIDHint != "" && (st.src.ParentSessionIDHint != "" || st.src.WorkspacePath != "") {
 		hdr = antigravityHeaderInfo{
@@ -1070,7 +1088,7 @@ func parseAntigravityStream(st *streamState) error {
 			WorkspacePath:   st.src.WorkspacePath,
 			StartedAt:       st.src.StartedAtHint,
 		}
-		parsedHead := parseAntigravityHeader(st.headBytes, agyDir, brainRoot, convID, agySummaryRow{WorkspacePath: st.src.WorkspacePath}, nil)
+		parsedHead := parseAntigravityHeader(st.headBytes, agyDir, brainRoot, convID, agySummaryRow{WorkspacePath: st.src.WorkspacePath}, nil, home)
 		hdr.StartedAt = cmp.Or(hdr.StartedAt, parsedHead.StartedAt)
 		if hdr.ParentSessionID == "" && parsedHead.ParentSessionID != "" {
 			hdr.ParentSessionID = parsedHead.ParentSessionID
@@ -1083,10 +1101,10 @@ func parseAntigravityStream(st *streamState) error {
 		var summaries map[string]agySummaryRow
 		var summary agySummaryRow
 		if agyDir != "" {
-			summaries = readAntigravitySummaryIndex(st.ctx, agyDir)
+			summaries = readAntigravitySummaryIndex(st.ctx, agyDir, home)
 			summary = summaries[convID]
 		}
-		hdr = parseAntigravityHeader(st.headBytes, agyDir, brainRoot, convID, summary, summaries)
+		hdr = parseAntigravityHeader(st.headBytes, agyDir, brainRoot, convID, summary, summaries, home)
 		if summary.Title != "" && st.src.TitleHint == "" {
 			st.src.TitleHint = summary.Title
 		}

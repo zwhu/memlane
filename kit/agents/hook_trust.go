@@ -124,7 +124,7 @@ func ProbeHostHookTrustWithBinary(ctx context.Context, hostKind, executable, pro
 			return report
 		}
 	}
-	return probeHostHookTrustTOML(empty, tomlPaths, index.entries)
+	return probeHostHookTrustTOML(empty, tomlPaths, index.entries, index.home, index.allowedTCC)
 }
 
 type managedHookIdentity struct {
@@ -149,12 +149,19 @@ func SupportsHookTrust(hostKind string) bool {
 }
 
 func canonicalHookPath(p string) string {
+	return canonicalHookPathWithTCC(p, CurrentUserHomeDir(), nil)
+}
+
+func canonicalHookPathWithTCC(p, home string, allowedTCC map[string]bool) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
 	cleaned := filepath.Clean(p)
 	if filepath.IsAbs(cleaned) {
+		if IsUnmanagedTCCPath(cleaned, home, allowedTCC) {
+			return cleaned
+		}
 		_, canon := ResolveExistingAncestorSymlinks(cleaned)
 		return canon
 	}
@@ -184,13 +191,22 @@ func WalkHookCommandEntries(groups map[string]any, visit func(event string, grou
 }
 
 type managedHookIndex struct {
-	paths    map[string]bool
-	entries  []managedHookFileEntry
-	handlers map[managedHookIdentity]managedHookFileEntry
+	home       string
+	allowedTCC map[string]bool
+	paths      map[string]bool
+	entries    []managedHookFileEntry
+	handlers   map[managedHookIdentity]managedHookFileEntry
 }
 
 func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath string) managedHookIndex {
-	index := managedHookIndex{paths: make(map[string]bool, len(hookPaths)*2), handlers: make(map[managedHookIdentity]managedHookFileEntry)}
+	home := CurrentUserHomeDir()
+	allowedTCC := AllowedTCCFolders(hookPaths, home)
+	index := managedHookIndex{
+		home:       home,
+		allowedTCC: allowedTCC,
+		paths:      make(map[string]bool, len(hookPaths)*2),
+		handlers:   make(map[managedHookIdentity]managedHookFileEntry),
+	}
 
 	for _, rawPath := range hookPaths {
 		trimmed := strings.TrimSpace(rawPath)
@@ -198,7 +214,7 @@ func collectManagedHookIndex(hostKind string, hookPaths []string, binaryPath str
 			continue
 		}
 		cleaned := filepath.Clean(trimmed)
-		canon := canonicalHookPath(cleaned)
+		canon := canonicalHookPathWithTCC(cleaned, home, allowedTCC)
 		index.paths[cleaned], index.paths[canon] = true, true
 		doc, err := readConfig(cleaned, configLimit, ParseJSONC)
 		if err != nil || doc == nil {
@@ -422,10 +438,10 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, inde
 		sourcePath := cmp.Or(strings.TrimSpace(item.SourcePath), strings.TrimSpace(item.SourcePathSnk))
 		eventName := DisplayHookEventName(cmp.Or(strings.TrimSpace(item.EventName), strings.TrimSpace(item.EventNameSnake)))
 
-		keyID, hasKeyID := parseHookStateKey(item.Key)
+		keyID, hasKeyID := parseHookStateKeyWithTCC(item.Key, index.home, index.allowedTCC)
 		sourcePath = cmp.Or(sourcePath, keyID.sourcePath)
 		eventName = cmp.Or(eventName, keyID.event)
-		id, hasID, valid := item.handlerIdentity(sourcePath, eventName, keyID, hasKeyID)
+		id, hasID, valid := item.handlerIdentityWithTCC(sourcePath, eventName, keyID, hasKeyID, index.home, index.allowedTCC)
 		if !valid {
 			continue
 		}
@@ -453,10 +469,10 @@ func evaluateRPCHookTrust(hostKind, binaryPath string, items []rpcHookItem, inde
 }
 
 // handlerIdentity reconciles RPC identity fields with the host's composite key.
-func (item rpcHookItem) handlerIdentity(sourcePath, event string, keyID managedHookIdentity, hasKeyID bool) (id managedHookIdentity, complete, valid bool) {
-	id = managedHookIdentity{sourcePath: canonicalHookPath(sourcePath), event: event, groupIdx: -1, handlerIdx: -1}
+func (item rpcHookItem) handlerIdentityWithTCC(sourcePath, event string, keyID managedHookIdentity, hasKeyID bool, home string, allowedTCC map[string]bool) (id managedHookIdentity, complete, valid bool) {
+	id = managedHookIdentity{sourcePath: canonicalHookPathWithTCC(sourcePath, home, allowedTCC), event: event, groupIdx: -1, handlerIdx: -1}
 	if item.Key != "" && !hasKeyID ||
-		item.SourcePathSnk != "" && canonicalHookPath(item.SourcePathSnk) != id.sourcePath ||
+		item.SourcePathSnk != "" && canonicalHookPathWithTCC(item.SourcePathSnk, home, allowedTCC) != id.sourcePath ||
 		item.EventNameSnake != "" && DisplayHookEventName(item.EventNameSnake) != id.event {
 		return id, false, false
 	}
@@ -525,7 +541,7 @@ func recordHookTrustEntry(report *HostHookTrustReport, entry HostHookTrustEntry)
 	}
 }
 
-func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, managedEntries []managedHookFileEntry) HostHookTrustReport {
+func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, managedEntries []managedHookFileEntry, home string, allowedTCC map[string]bool) HostHookTrustReport {
 	if len(managedEntries) == 0 {
 		return report
 	}
@@ -545,7 +561,7 @@ func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, mana
 				continue
 			}
 			stateByKey[rawKey] = entryMap
-			if id, ok := parseHookStateKey(rawKey); ok {
+			if id, ok := parseHookStateKeyWithTCC(rawKey, home, allowedTCC); ok {
 				stateByKey[id.stateKey()] = entryMap
 			}
 		}
@@ -558,7 +574,7 @@ func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, mana
 	for _, entry := range managedEntries {
 		id := entry.managedHookIdentity
 		rawKey := id.stateKey()
-		id.sourcePath = canonicalHookPath(id.sourcePath)
+		id.sourcePath = canonicalHookPathWithTCC(id.sourcePath, home, allowedTCC)
 		canonKey := id.stateKey()
 		stateObj := stateByKey[canonKey]
 		if stateObj == nil {
@@ -579,6 +595,10 @@ func probeHostHookTrustTOML(report HostHookTrustReport, tomlPaths []string, mana
 }
 
 func parseHookStateKey(key string) (managedHookIdentity, bool) {
+	return parseHookStateKeyWithTCC(key, CurrentUserHomeDir(), nil)
+}
+
+func parseHookStateKeyWithTCC(key, home string, allowedTCC map[string]bool) (managedHookIdentity, bool) {
 	parts := [3]string{}
 	for i := len(parts) - 1; i >= 0; i-- {
 		colon := strings.LastIndexByte(key, ':')
@@ -587,7 +607,7 @@ func parseHookStateKey(key string) (managedHookIdentity, bool) {
 		}
 		key, parts[i] = key[:colon], key[colon+1:]
 	}
-	path, event := canonicalHookPath(key), DisplayHookEventName(parts[0])
+	path, event := canonicalHookPathWithTCC(key, home, allowedTCC), DisplayHookEventName(parts[0])
 	groupIdx, groupErr := strconv.Atoi(parts[1])
 	handlerIdx, handlerErr := strconv.Atoi(parts[2])
 	if path == "" || !validHookEvent(event, "") || groupErr != nil || handlerErr != nil || groupIdx < 0 || handlerIdx < 0 {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/zwhu/memlane/core/hooks"
+	"github.com/zwhu/memlane/kit/agents"
 )
 
 // MaxReadPathBytes bounds a stored repo-relative read path in UTF-8 bytes.
@@ -87,13 +88,26 @@ func ProjectRelativeReadPath(rawPath, cwd string, canonicalAliases []string) (st
 		return "", false
 	}
 
+	home := agents.CurrentUserHomeDir()
+	allowedTCC := agents.AllowedTCCFolders(canonicalAliases, home)
+
 	var baseAbs string
 	if filepath.IsAbs(cleaned) {
+		if agents.IsUnmanagedTCCPath(cleaned, home, allowedTCC) {
+			return "", false
+		}
 		baseAbs = string(filepath.Separator)
 	} else {
 		cwd = strings.TrimSpace(cwd)
 		if cwd == "" || !filepath.IsAbs(cwd) || strings.ContainsAny(cwd, "\x00\r\n") ||
 			strings.HasPrefix(cwd, "~") || strings.HasPrefix(cwd, "$") {
+			return "", false
+		}
+		// Independently check cwd and the lexically joined path so a relative
+		// path containing ".." (e.g. cwd=~/Documents/Codex, raw=../../work/repo/a.go)
+		// cannot trigger CanonicalWorkspacePath(cwd) on an unmanaged TCC folder.
+		if agents.IsUnmanagedTCCPath(cwd, home, allowedTCC) ||
+			agents.IsUnmanagedTCCPath(filepath.Clean(filepath.Join(cwd, cleaned)), home, allowedTCC) {
 			return "", false
 		}
 		baseAbs = CanonicalWorkspacePath(cwd)
@@ -122,7 +136,7 @@ func ProjectRelativeReadPath(rawPath, cwd string, canonicalAliases []string) (st
 
 	rel := matchAliases(target)
 	if rel == "" {
-		if mapped, _, ok := ResolveGitWorktreeMainPath(target); ok {
+		if mapped, _, ok := ResolveGitWorktreeMainPathWithTCC(target, home, allowedTCC); ok {
 			rel = matchAliases(mapped)
 		}
 	}

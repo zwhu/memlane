@@ -7,7 +7,6 @@ import (
 	"log"
 	"maps"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -25,8 +24,8 @@ func (s *Server) workspaceHome() string {
 	if home := strings.TrimSpace(s.cfg.DiscoveryOptions.Home); home != "" {
 		return filepath.Clean(home)
 	}
-	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
-		return filepath.Clean(home)
+	if home := agents.CurrentUserHomeDir(); home != "" {
+		return home
 	}
 	return ""
 }
@@ -37,25 +36,31 @@ func resolveDiscoverableWorkspace(rawPath string, filter agents.WorkspacePathFil
 		return "", false
 	}
 	clean := filepath.Clean(rawPath)
-	info, err := os.Stat(clean)
+	// Step 0: pure lexical macOS TCC guard (must NOT reject .gemini/.worktrees
+	// before Step 1 so active linked worktrees still map to their main repo).
+	if filter.IsTCCProtected(clean) {
+		return "", false
+	}
+	home := filter.Home()
+	info, err := agents.ProbeStat(clean)
 	if err != nil || !info.IsDir() {
 		return "", false
 	}
 	// Step 1: resolve active linked worktrees to their durable main repository
 	// root before applying path exclusions so an active worktree under
 	// ~/.gemini/antigravity/worktrees/ or .worktrees/ still maps to its main repo.
-	if _, mainRoot, ok := domain.ResolveGitWorktreeMainPath(clean); ok {
-		if domain.IsBrokenGitWorktree(mainRoot) || !filter.AllowsDirectory(mainRoot) {
+	if _, mainRoot, ok := domain.ResolveGitWorktreeMainPathWithTCC(clean, home, nil); ok {
+		if !filter.AllowsDirectory(mainRoot) || domain.IsBrokenGitWorktreeWithTCC(mainRoot, home, nil) {
 			return "", false
 		}
 		return mainRoot, true
 	}
 	// Step 2: reject broken/dangling worktrees and host-internal/excluded paths.
-	if domain.IsBrokenGitWorktree(clean) {
+	if filter.RejectsLexically(clean) || domain.IsBrokenGitWorktreeWithTCC(clean, home, nil) {
 		return "", false
 	}
 	resolved, _, ok := filter.ResolveWorkspace(clean)
-	if !ok || domain.IsBrokenGitWorktree(resolved) {
+	if !ok || domain.IsBrokenGitWorktreeWithTCC(resolved, home, nil) {
 		return "", false
 	}
 	return resolved, true
@@ -115,6 +120,8 @@ func (s *Server) markProjectWorkspacesLinked(ctx context.Context, projectID stri
 }
 
 type managedWorkspaceAliases struct {
+	home       string
+	allowedTCC map[string]bool
 	paths      map[string]struct{}
 	identities agents.FileIdentitySet
 }
@@ -124,11 +131,17 @@ func (aliases *managedWorkspaceAliases) add(raw string) {
 	if !filepath.IsAbs(path) {
 		return
 	}
+	if kind := agents.TCCProtectedFolderKind(path, aliases.home); kind != "" {
+		if aliases.allowedTCC == nil {
+			aliases.allowedTCC = make(map[string]bool, 4)
+		}
+		aliases.allowedTCC[kind] = true
+	}
 	aliases.paths[path] = struct{}{}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+	if resolved, err := agents.ProbeEvalSymlinks(path); err == nil {
 		aliases.paths[resolved] = struct{}{}
 	}
-	if info, err := os.Stat(path); err == nil && info.IsDir() {
+	if info, err := agents.ProbeStat(path); err == nil && info.IsDir() {
 		aliases.identities.Add(info)
 	}
 }
@@ -141,8 +154,10 @@ func pathCoveredByAliases(rawPath string, aliases *managedWorkspaceAliases) bool
 		if _, ok := aliases.paths[path]; ok {
 			return true
 		}
-		if info, err := os.Stat(path); err == nil && aliases.identities.Contains(info) {
-			return true
+		if !agents.IsUnmanagedTCCPath(path, aliases.home, aliases.allowedTCC) {
+			if info, err := agents.ProbeStat(path); err == nil && aliases.identities.Contains(info) {
+				return true
+			}
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
@@ -274,7 +289,8 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 	if writeDomainError(w, err) {
 		return
 	}
-	managedAliases := managedWorkspaceAliases{paths: make(map[string]struct{}, len(projects))}
+	home := s.workspaceHome()
+	managedAliases := managedWorkspaceAliases{home: home, paths: make(map[string]struct{}, len(projects))}
 	for _, p := range projects {
 		for _, alias := range p.Aliases {
 			managedAliases.add(alias)
@@ -295,27 +311,27 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			}
 		}
 	}
-	pathFilter := agents.NewWorkspacePathFilter(s.workspaceHome())
+	pathFilter := agents.NewWorkspacePathFilter(home)
 	seen := make(map[string]struct{}, len(rows))
 	var seenIdentities agents.FileIdentitySet
 	include := func(cleanPath string) bool {
 		if !filepath.IsAbs(cleanPath) || ctx.Err() != nil {
 			return false
 		}
-		if domain.IsBrokenGitWorktree(cleanPath) || !pathFilter.AllowsDirectory(cleanPath) {
+		if !pathFilter.AllowsDirectory(cleanPath) || domain.IsBrokenGitWorktreeWithTCC(cleanPath, home, nil) {
 			return false
 		}
-		info, err := os.Stat(cleanPath)
+		info, err := agents.ProbeStat(cleanPath)
 		if err != nil || !info.IsDir() || pathCoveredByAliases(cleanPath, &managedAliases) {
 			return false
 		}
-		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPath(cleanPath); ok {
+		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPathWithTCC(cleanPath, home, managedAliases.allowedTCC); ok {
 			if pathCoveredByAliases(mapped, &managedAliases) || pathCoveredByAliases(mainRoot, &managedAliases) {
 				return false
 			}
 		}
 		dedupKey := cleanPath
-		if resolved, err := filepath.EvalSymlinks(cleanPath); err == nil && resolved != cleanPath {
+		if resolved, err := agents.ProbeEvalSymlinks(cleanPath); err == nil && resolved != cleanPath {
 			if pathCoveredByAliases(resolved, &managedAliases) {
 				return false
 			}
@@ -334,13 +350,13 @@ func (s *Server) listDiscoveredWorkspaces(w http.ResponseWriter, r *http.Request
 			return false
 		}
 		origClean := filepath.Clean(trimmedPath)
-		if !filepath.IsAbs(origClean) || pathCoveredByAliases(origClean, &managedAliases) {
+		if !filepath.IsAbs(origClean) || pathFilter.IsTCCProtected(origClean) || pathCoveredByAliases(origClean, &managedAliases) {
 			return false
 		}
 		view.Path = origClean
 		// Step 1: resolve active linked worktrees to their durable main repository
 		// root before applying broken-worktree and path-exclusion checks.
-		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPath(origClean); ok {
+		if mapped, mainRoot, ok := domain.ResolveGitWorktreeMainPathWithTCC(origClean, home, managedAliases.allowedTCC); ok {
 			if pathCoveredByAliases(mapped, &managedAliases) || pathCoveredByAliases(mainRoot, &managedAliases) {
 				return false
 			}
