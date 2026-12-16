@@ -263,17 +263,21 @@ func runApp(args []string, stderr io.Writer) int {
 	log.Printf("桌面应用启动：pid=%d exe=%s config=%s", os.Getpid(), exePath, configuration)
 	diskWatcher := newDiskBinaryWatcher(exePath, configuration)
 	var relaunchAfterQuit atomic.Bool
+	var inAppUpdateStaged atomic.Bool
+	mygo.Updater.SetPrereleases(true)
 	desktop := app.New(cfg, cmp.Or(pathError, err))
+	desktop.SetCurrentVersion(cmp.Or(strings.TrimSpace(mygo.App.Version()), app.AppVersion))
 	mygo.Theme.SetSource(appearanceSource(configuration, desktop.AppearancePreference()))
 	desktop.ApplyAppearanceSource = func(mode string) {
 		mygo.Theme.SetSource(themeSourceForMode(mode))
 	}
+	relaunchArgs := inAppRelaunchArgs(*config, configuration)
 	mygo.App.OnReady(func() {
-		openDesktop(desktop, configuration, firstDefault, instanceLock != nil, *config != "" || resolved.Engine == "native", diskWatcher, &relaunchAfterQuit)
+		openDesktop(desktop, configuration, firstDefault, instanceLock != nil, *config != "" || resolved.Engine == "native", diskWatcher, &relaunchAfterQuit, &inAppUpdateStaged, relaunchArgs)
 	})
 	runErr := mygo.App.Run()
 	_ = instanceLock.Release()
-	if runErr == nil && relaunchAfterQuit.Load() && diskWatcher != nil {
+	if shouldSpawnDiskRelaunch(runErr, &relaunchAfterQuit, &inAppUpdateStaged, diskWatcher) {
 		log.Printf("旧版应用已退出，正在拉起磁盘新版应用：path=%s", diskWatcher.Path())
 		if err := spawnRelaunchedApp(diskWatcher.Path(), configuration, args); err != nil {
 			log.Printf("自重启新版应用失败：%v", err)
@@ -282,7 +286,7 @@ func runApp(args []string, stderr io.Writer) int {
 	return reportError(stderr, runErr)
 }
 
-func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInstance, explicitConfig bool, diskWatcher *diskBinaryWatcher, relaunchAfterQuit *atomic.Bool) {
+func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInstance, explicitConfig bool, diskWatcher *diskBinaryWatcher, relaunchAfterQuit, inAppUpdateStaged *atomic.Bool, relaunchArgs []string) {
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:         "Memlane",
 		Width:         1200,
@@ -325,6 +329,9 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 	)
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		quitCoord.HandleBeforeQuit(e.PreventDefault)
+	})
+	mygo.App.OnQuitCanceled(func() {
+		handleAppQuitCanceled(quitCoord, desktop)
 	})
 	hideOnClose := func(window *mygo.Window) {
 		window.OnClose(func(event *mygo.CloseEvent) {
@@ -398,9 +405,20 @@ func openDesktop(desktop *app.App, configuration string, firstDefault, ownsInsta
 		}
 	}
 
+	inAppUpdater := newMyGoInAppUpdater(mygoInAppUpdaterConfig{
+		inAppUpdateStaged:         inAppUpdateStaged,
+		relaunchAfterQuit:         relaunchAfterQuit,
+		prepareRelaunchKeepDaemon: quitCoord.PrepareRelaunchKeepDaemon,
+		relaunchArgs:              relaunchArgs,
+		logf:                      log.Printf,
+	})
+	desktop.InAppUpdater = inAppUpdater
+
 	diskUpdate := &diskUpdateCoordinator{
 		watcher:           diskWatcher,
 		relaunchAfterQuit: relaunchAfterQuit,
+		inAppUpdateStaged: inAppUpdateStaged,
+		inAppRelaunch:     desktop.RequestInAppRelaunch,
 		updateUI:          func(fn func()) { desktop.Update(fn) },
 		setPending:        desktop.SetDiskUpdatePending,
 		requestQuit:       quitCoord.RequestQuit,

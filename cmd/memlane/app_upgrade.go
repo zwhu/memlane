@@ -1,15 +1,21 @@
 package main
 
 import (
+	"cmp"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/egoist/mygo"
+	"github.com/zwhu/memlane/app"
 	"github.com/zwhu/memlane/internal/bootstrap"
 	"github.com/zwhu/memlane/kit/daemon"
 )
@@ -133,6 +139,8 @@ func attachAppRuntimeLog(configPath string, stderr io.Writer) func() {
 type diskUpdateCoordinator struct {
 	watcher           *diskBinaryWatcher
 	relaunchAfterQuit *atomic.Bool
+	inAppUpdateStaged *atomic.Bool
+	inAppRelaunch     func()
 	updateUI          func(func())
 	setPending        func(bool)
 	requestQuit       func(stopServices bool)
@@ -144,7 +152,16 @@ type diskUpdateCoordinator struct {
 }
 
 func (c *diskUpdateCoordinator) TriggerRelaunch() {
-	if c == nil || !c.relaunchStarted.CompareAndSwap(false, true) {
+	if c == nil {
+		return
+	}
+	if c.inAppUpdateStaged != nil && c.inAppUpdateStaged.Load() {
+		if c.inAppRelaunch != nil {
+			c.inAppRelaunch()
+		}
+		return
+	}
+	if !c.relaunchStarted.CompareAndSwap(false, true) {
 		return
 	}
 	if c.relaunchAfterQuit != nil {
@@ -161,7 +178,9 @@ func (c *diskUpdateCoordinator) TriggerRelaunch() {
 }
 
 func (c *diskUpdateCoordinator) CheckAsync() {
-	if c == nil || c.watcher == nil || c.relaunchStarted.Load() || !c.checkRunning.CompareAndSwap(false, true) {
+	if c == nil || c.watcher == nil || c.relaunchStarted.Load() ||
+		(c.inAppUpdateStaged != nil && c.inAppUpdateStaged.Load()) ||
+		!c.checkRunning.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -171,7 +190,8 @@ func (c *diskUpdateCoordinator) CheckAsync() {
 }
 
 func (c *diskUpdateCoordinator) checkSync() {
-	if c == nil || c.watcher == nil || c.relaunchStarted.Load() {
+	if c == nil || c.watcher == nil || c.relaunchStarted.Load() ||
+		(c.inAppUpdateStaged != nil && c.inAppUpdateStaged.Load()) {
 		return
 	}
 	if !c.watcher.CheckDiskChanged() {
@@ -181,7 +201,7 @@ func (c *diskUpdateCoordinator) checkSync() {
 		c.logf("检测到磁盘应用二进制已更新，展示顶部重启生效横幅：path=%s", c.watcher.Path())
 	}
 	apply := func() {
-		if c.relaunchStarted.Load() {
+		if c.relaunchStarted.Load() || (c.inAppUpdateStaged != nil && c.inAppUpdateStaged.Load()) {
 			return
 		}
 		if c.setPending != nil {
@@ -193,6 +213,166 @@ func (c *diskUpdateCoordinator) checkSync() {
 		return
 	}
 	apply()
+}
+
+// inAppRelaunchArgs returns explicit clean arguments for mygo.App.Relaunch so
+// Launch Services never forwards stale os.Args (such as -psn_0_...).
+func inAppRelaunchArgs(configFlag, configuration string) []string {
+	if strings.TrimSpace(configFlag) == "" {
+		return []string{"app"}
+	}
+	return []string{"app", "--config", cmp.Or(strings.TrimSpace(configuration), strings.TrimSpace(configFlag))}
+}
+
+// shouldSpawnDiskRelaunch gates the legacy disk-binary relaunch helper so it
+// never races mygo.Updater's installAfterExit helper once an in-app update is staged.
+func shouldSpawnDiskRelaunch(runErr error, relaunchAfterQuit, inAppUpdateStaged *atomic.Bool, diskWatcher *diskBinaryWatcher) bool {
+	if runErr != nil || diskWatcher == nil || relaunchAfterQuit == nil || !relaunchAfterQuit.Load() {
+		return false
+	}
+	if inAppUpdateStaged != nil && inAppUpdateStaged.Load() {
+		return false
+	}
+	return true
+}
+
+func handleAppQuitCanceled(quitCoord *daemon.QuitCoordinator, desktop *app.App) {
+	if quitCoord != nil {
+		quitCoord.HandleQuitCanceled()
+	}
+	if desktop != nil {
+		if desktop.Update != nil {
+			desktop.Update(desktop.HandleInAppRelaunchCanceled)
+		} else {
+			desktop.HandleInAppRelaunchCanceled()
+		}
+	}
+}
+
+type mygoInAppUpdaterConfig struct {
+	probeEnabled              func() bool
+	check                     func(ctx context.Context) (*app.InAppUpdate, error)
+	install                   func(ctx context.Context, update *app.InAppUpdate, onProgress func(downloaded, total int64)) error
+	relaunch                  func(args ...string)
+	prepareRelaunchKeepDaemon func()
+	inAppUpdateStaged         *atomic.Bool
+	relaunchAfterQuit         *atomic.Bool
+	relaunchArgs              []string
+	logf                      func(string, ...any)
+}
+
+type mygoInAppUpdater struct {
+	probeEnabled              func() bool
+	check                     func(ctx context.Context) (*app.InAppUpdate, error)
+	install                   func(ctx context.Context, update *app.InAppUpdate, onProgress func(downloaded, total int64)) error
+	relaunch                  func(args ...string)
+	prepareRelaunchKeepDaemon func()
+	inAppUpdateStaged         *atomic.Bool
+	relaunchAfterQuit         *atomic.Bool
+	relaunchArgs              []string
+	logf                      func(string, ...any)
+}
+
+func newMyGoInAppUpdater(cfg mygoInAppUpdaterConfig) *mygoInAppUpdater {
+	if cfg.probeEnabled == nil {
+		cfg.probeEnabled = mygo.Updater.Enabled
+	}
+	if cfg.check == nil {
+		cfg.check = func(ctx context.Context) (*app.InAppUpdate, error) {
+			upd, err := mygo.Updater.Check(ctx)
+			if err != nil || upd == nil {
+				return nil, err
+			}
+			return &app.InAppUpdate{
+				Version: upd.Version,
+				Notes:   upd.Notes,
+				Raw:     upd,
+			}, nil
+		}
+	}
+	if cfg.install == nil {
+		cfg.install = func(ctx context.Context, update *app.InAppUpdate, onProgress func(downloaded, total int64)) error {
+			if update == nil {
+				return errors.New("missing update payload")
+			}
+			raw, ok := update.Raw.(*mygo.Update)
+			if !ok || raw == nil {
+				return errors.New("invalid mygo update payload")
+			}
+			return raw.Install(ctx, onProgress)
+		}
+	}
+	if cfg.relaunch == nil {
+		cfg.relaunch = mygo.App.Relaunch
+	}
+	args := slices.Clone(cfg.relaunchArgs)
+	if len(args) == 0 {
+		args = []string{"app"}
+	}
+	return &mygoInAppUpdater{
+		probeEnabled:              cfg.probeEnabled,
+		check:                     cfg.check,
+		install:                   cfg.install,
+		relaunch:                  cfg.relaunch,
+		prepareRelaunchKeepDaemon: cfg.prepareRelaunchKeepDaemon,
+		inAppUpdateStaged:         cfg.inAppUpdateStaged,
+		relaunchAfterQuit:         cfg.relaunchAfterQuit,
+		relaunchArgs:              args,
+		logf:                      cfg.logf,
+	}
+}
+
+func (u *mygoInAppUpdater) ProbeEnabled() bool {
+	if u == nil || u.probeEnabled == nil {
+		return false
+	}
+	return u.probeEnabled()
+}
+
+func (u *mygoInAppUpdater) Check(ctx context.Context) (*app.InAppUpdate, error) {
+	if u == nil || u.check == nil {
+		return nil, errors.New("in-app updater unavailable")
+	}
+	return u.check(ctx)
+}
+
+func (u *mygoInAppUpdater) Install(ctx context.Context, update *app.InAppUpdate, onProgress func(downloaded, total int64)) error {
+	if u == nil || u.install == nil {
+		return errors.New("in-app updater unavailable")
+	}
+	if err := u.install(ctx, update, onProgress); err != nil {
+		return err
+	}
+	if u.inAppUpdateStaged != nil {
+		u.inAppUpdateStaged.Store(true)
+	}
+	if u.relaunchAfterQuit != nil {
+		u.relaunchAfterQuit.Store(false)
+	}
+	if u.logf != nil && update != nil {
+		u.logf("应用内更新已暂存，等待重启生效：version=%s", update.Version)
+	}
+	return nil
+}
+
+func (u *mygoInAppUpdater) Relaunch() error {
+	if u == nil || u.relaunch == nil {
+		return errors.New("in-app updater unavailable")
+	}
+	if u.inAppUpdateStaged != nil {
+		u.inAppUpdateStaged.Store(true)
+	}
+	if u.relaunchAfterQuit != nil {
+		u.relaunchAfterQuit.Store(false)
+	}
+	if u.prepareRelaunchKeepDaemon != nil {
+		u.prepareRelaunchKeepDaemon()
+	}
+	if u.logf != nil {
+		u.logf("触发应用内更新重启（保留后台服务由新版热替换）：args=%v", u.relaunchArgs)
+	}
+	u.relaunch(u.relaunchArgs...)
+	return nil
 }
 
 func relaunchLogPath(configPath string) string {

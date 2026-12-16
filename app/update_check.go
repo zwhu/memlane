@@ -122,6 +122,24 @@ func (a *App) currentAppVersion() string {
 	return cmp.Or(strings.TrimSpace(a.CurrentVersion), AppVersion)
 }
 
+// SetCurrentVersion overrides the running app version (e.g. from mygo.App.Version())
+// and clears any post-restart failure notice that is already satisfied by the real version.
+func (a *App) SetCurrentVersion(version string) {
+	a.CurrentVersion = strings.TrimSpace(version)
+	if a.updateCheck.PendingFailedVersion != "" && updates.CompareSemver(a.currentAppVersion(), a.updateCheck.PendingFailedVersion) >= 0 {
+		a.updateCheck.PendingFailedVersion = ""
+		a.updateCheck.PendingFailedNotice = ""
+		a.updateCheck.PendingFailedDismissed = false
+	}
+}
+
+// HandleInAppRelaunchCanceled restores staged_ready if an OS/window quit event was canceled.
+func (a *App) HandleInAppRelaunchCanceled() {
+	if a.updateCheck.Phase == updatePhaseApplying {
+		a.updateCheck.Phase = updatePhaseStagedReady
+	}
+}
+
 func (a *App) pendingUpdateReceiptPath() (string, error) {
 	return a.clientStateSiblingPath(updates.PendingUpdateReceiptFile, "更新状态存储位置不可用")
 }
@@ -435,6 +453,7 @@ func (a *App) StartInAppUpdate() {
 			st.PendingFailedVersion = ""
 			st.PendingFailedNotice = ""
 			st.PendingFailedDismissed = false
+			a.diskUpdatePending = false
 		})
 	}()
 }
