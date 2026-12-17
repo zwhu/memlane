@@ -32,12 +32,12 @@ func TestFetchLatestReleaseFallbackFrom403ToAtom(t *testing.T) {
     <link rel="alternate" type="text/html" href="https://github.com/zwhu/memlane/releases/tag/nightly-latest"/>
   </entry>
   <entry>
-    <title>Memlane v0.1.0-beta.9</title>
-    <link rel="alternate" type="text/html" href="https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.9"/>
-  </entry>
-  <entry>
     <title>Memlane v0.1.0-beta.10</title>
     <link rel="alternate" type="text/html" href="https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.10"/>
+  </entry>
+  <entry>
+    <title>Memlane v0.1.0-beta.11</title>
+    <link rel="alternate" type="text/html" href="https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.11"/>
   </entry>
 </feed>`))
 		default:
@@ -47,12 +47,12 @@ func TestFetchLatestReleaseFallbackFrom403ToAtom(t *testing.T) {
 	defer srv.Close()
 
 	latest, relURL, relName, hasUpdate, err := fetchLatestReleaseWithFallback(
-		context.Background(), srv.Client(), srv.URL+"/api", srv.URL+"/atom", "0.1.0-beta.9",
+		context.Background(), srv.Client(), srv.URL+"/api", srv.URL+"/atom", "0.1.0-beta.10",
 	)
 	if err != nil {
 		t.Fatalf("expected atom fallback to succeed, got err: %v", err)
 	}
-	if latest != "v0.1.0-beta.10" || relURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.10" || relName != "Memlane v0.1.0-beta.10" || !hasUpdate {
+	if latest != "v0.1.0-beta.11" || relURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.11" || relName != "Memlane v0.1.0-beta.11" || !hasUpdate {
 		t.Fatalf("unexpected fallback result: latest=%q url=%q name=%q hasUpdate=%v", latest, relURL, relName, hasUpdate)
 	}
 }
@@ -63,7 +63,7 @@ func TestFetchLatestReleaseCustomAPIDoesNotFallbackToExternalAtom(t *testing.T) 
 	}))
 	defer srv.Close()
 
-	_, _, _, _, err := FetchLatestRelease(context.Background(), srv.Client(), srv.URL+"/releases", "0.1.0-beta.9")
+	_, _, _, _, err := FetchLatestRelease(context.Background(), srv.Client(), srv.URL+"/releases", "0.1.0-beta.10")
 	if !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("expected ErrRateLimited for custom apiURL 403, got: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestFetchLatestReleaseDoubleFailurePreservesRateLimitError(t *testing.T) {
 	defer srv.Close()
 
 	_, _, _, _, err := fetchLatestReleaseWithFallback(
-		context.Background(), srv.Client(), srv.URL+"/api", srv.URL+"/atom", "0.1.0-beta.9",
+		context.Background(), srv.Client(), srv.URL+"/api", srv.URL+"/atom", "0.1.0-beta.10",
 	)
 	if !errors.Is(err, ErrRateLimited) {
 		t.Fatalf("expected ErrRateLimited when both API 429 and Atom 502 fail, got: %v", err)

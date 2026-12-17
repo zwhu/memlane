@@ -146,7 +146,7 @@ func TestInAppUpdateStateMachineAndPendingReceipt(t *testing.T) {
 	mock := &mockInAppUpdater{
 		probeFn: func() bool { return true },
 		checkFn: func(ctx context.Context) (*InAppUpdate, error) {
-			return &InAppUpdate{Version: "0.1.0-beta.10", Notes: "Beta 10"}, nil
+			return &InAppUpdate{Version: "0.1.0-beta.99", Notes: "Beta 99"}, nil
 		},
 		installFn: func(ctx context.Context, update *InAppUpdate, onProgress func(downloaded, total int64)) error {
 			onProgress(5*1024*1024, 20*1024*1024)
@@ -160,7 +160,7 @@ func TestInAppUpdateStateMachineAndPendingReceipt(t *testing.T) {
 	// 1. Check -> available
 	withLock(func() { a.CheckForUpdates() })
 	waitFor(func() bool { return a.updateCheck.effectivePhase() == updatePhaseAvailable })
-	if a.updateCheck.LatestVersion != "0.1.0-beta.10" || !a.updateCheck.HasUpdate {
+	if a.updateCheck.LatestVersion != "0.1.0-beta.99" || !a.updateCheck.HasUpdate {
 		t.Fatalf("unexpected available state: %+v", a.updateCheck)
 	}
 
@@ -186,8 +186,8 @@ func TestInAppUpdateStateMachineAndPendingReceipt(t *testing.T) {
 
 	close(installUnblock)
 	waitFor(func() bool { return a.updateCheck.effectivePhase() == updatePhaseStagedReady })
-	if a.updateCheck.StagedVersion != "0.1.0-beta.10" {
-		t.Fatalf("expected StagedVersion=0.1.0-beta.10, got %q", a.updateCheck.StagedVersion)
+	if a.updateCheck.StagedVersion != "0.1.0-beta.99" {
+		t.Fatalf("expected StagedVersion=0.1.0-beta.99, got %q", a.updateCheck.StagedVersion)
 	}
 
 	// Verify pending-update.json was written with relaunch_requested=false.
@@ -195,7 +195,7 @@ func TestInAppUpdateStateMachineAndPendingReceipt(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("expected pending-update.json after staging, ok=%v err=%v", ok, err)
 	}
-	if receipt.FromVersion != AppVersion || receipt.TargetVersion != "0.1.0-beta.10" || receipt.RelaunchRequested {
+	if receipt.FromVersion != AppVersion || receipt.TargetVersion != "0.1.0-beta.99" || receipt.RelaunchRequested {
 		t.Fatalf("unexpected staged receipt: %+v", receipt)
 	}
 
@@ -224,7 +224,7 @@ func TestStagedVersionRetentionAcrossRechecks(t *testing.T) {
 	a, withLock, waitFor := newUpdateTestApp(t, stateFile)
 
 	var feedVersion atomic.Value
-	feedVersion.Store("0.1.0-beta.10")
+	feedVersion.Store("0.1.0-beta.99")
 
 	mock := &mockInAppUpdater{
 		probeFn: func() bool { return true },
@@ -238,15 +238,15 @@ func TestStagedVersionRetentionAcrossRechecks(t *testing.T) {
 	}
 	a.InAppUpdater = mock
 
-	// Seed staged_ready at beta.10.
+	// Seed staged_ready at beta.99.
 	withLock(func() {
 		a.updateCheck.Phase = updatePhaseStagedReady
-		a.updateCheck.StagedVersion = "0.1.0-beta.10"
-		a.updateCheck.LatestVersion = "0.1.0-beta.10"
+		a.updateCheck.StagedVersion = "0.1.0-beta.99"
+		a.updateCheck.LatestVersion = "0.1.0-beta.99"
 		a.updateCheck.HasUpdate = true
 	})
 
-	// Re-check returning same version beta.10 must retain staged_ready.
+	// Re-check returning same version beta.99 must retain staged_ready.
 	withLock(func() { a.CheckForUpdates() })
 	waitFor(func() bool { return !a.updateCheck.Checking && a.updateCheck.Checked })
 	if a.updateCheck.effectivePhase() != updatePhaseStagedReady {
@@ -264,15 +264,15 @@ func TestStagedVersionRetentionAcrossRechecks(t *testing.T) {
 		t.Fatalf("expected staged_ready retained when feed returns nil, got %q", a.updateCheck.effectivePhase())
 	}
 
-	// Re-check returning newer beta.11 must transition to available for beta.11.
-	feedVersion.Store("0.1.0-beta.11")
+	// Re-check returning newer beta.100 must transition to available for beta.100.
+	feedVersion.Store("0.1.0-beta.100")
 	withLock(func() {
 		a.updateCheck.Checked = false
 		a.CheckForUpdates()
 	})
 	waitFor(func() bool { return !a.updateCheck.Checking && a.updateCheck.Checked })
-	if a.updateCheck.effectivePhase() != updatePhaseAvailable || a.updateCheck.LatestVersion != "0.1.0-beta.11" {
-		t.Fatalf("expected transition to available(beta.11), got phase=%q latest=%q", a.updateCheck.effectivePhase(), a.updateCheck.LatestVersion)
+	if a.updateCheck.effectivePhase() != updatePhaseAvailable || a.updateCheck.LatestVersion != "0.1.0-beta.100" {
+		t.Fatalf("expected transition to available(beta.100), got phase=%q latest=%q", a.updateCheck.effectivePhase(), a.updateCheck.LatestVersion)
 	}
 }
 
@@ -395,10 +395,10 @@ func TestPendingUpdateReceiptTCCNoticeAndConsumeDelete(t *testing.T) {
 	stateFile := filepath.Join(dir, "client-state.json")
 	receiptPath := filepath.Join(dir, updates.PendingUpdateReceiptFile)
 
-	// 1. Failed update (running beta.9, target beta.10) -> consumes receipt and surfaces TCC banner.
+	// 1. Failed update (running AppVersion, target beta.99) -> consumes receipt and surfaces TCC banner.
 	if err := updates.WritePendingUpdateReceipt(receiptPath, updates.PendingUpdateReceipt{
-		FromVersion:       "0.1.0-beta.9",
-		TargetVersion:     "0.1.0-beta.10",
+		FromVersion:       AppVersion,
+		TargetVersion:     "0.1.0-beta.99",
 		RelaunchRequested: true,
 	}); err != nil {
 		t.Fatalf("write receipt: %v", err)
@@ -421,16 +421,16 @@ func TestPendingUpdateReceiptTCCNoticeAndConsumeDelete(t *testing.T) {
 
 	tt := ui.NewTester(a.View, 1200, 820)
 	tt.Frame()
-	if !tt.HasText("自动更新未能完成（目标版本 v0.1.0-beta.10）") {
+	if !tt.HasText("自动更新未能完成（目标版本 v0.1.0-beta.99）") {
 		t.Fatalf("expected TCC failure banner in App.View, texts=%v", tt.Texts())
 	}
 	clickProjectUI(t, tt, "前往下载页面")
-	if openedURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.10" {
+	if openedURL != "https://github.com/zwhu/memlane/releases/tag/v0.1.0-beta.99" {
 		t.Fatalf("expected download URL for failed target version, got %q", openedURL)
 	}
 	clickProjectUI(t, tt, "知道了")
 	tt.Frame()
-	if tt.HasText("自动更新未能完成（目标版本 v0.1.0-beta.10）") {
+	if tt.HasText("自动更新未能完成（目标版本 v0.1.0-beta.99）") {
 		t.Fatal("expected top TCC banner to hide after clicking 知道了")
 	}
 

@@ -15,7 +15,7 @@ import (
 	"github.com/zwhu/memlane/kit/daemon"
 )
 
-const DefaultVersion = "0.1.0-beta.9"
+const DefaultVersion = "0.1.0-beta.10"
 
 func ComponentIDs() []string { return []string{"native-engine"} }
 
