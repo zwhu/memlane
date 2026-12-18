@@ -66,17 +66,28 @@ func (q *ProjectQueueState) applyAutoCaptureMeta(enabled *bool, version int64, u
 		q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason = updatedAt, actor, reason
 	}
 }
-func (q *ProjectQueueState) autoCaptureStatus(p AccessProject) (string, string, string) {
+func (q *ProjectQueueState) autoCaptureStatus(p AccessProject, hasError, hasWarning bool) (string, string, string) {
 	updatedAt, actor, reason := p.AutoCaptureUpdatedAt, p.AutoCaptureActor, p.AutoCaptureReason
 	if q.AutoCapture != nil && (p.AutoCapture == nil || q.AutoCaptureVersion > p.AutoCaptureVersion || (q.AutoCaptureVersion == p.AutoCaptureVersion && q.AutoCaptureUpdatedAt != "")) {
 		updatedAt, actor, reason = q.AutoCaptureUpdatedAt, q.AutoCaptureActor, q.AutoCaptureReason
 	}
-	return formatAutoCaptureStatus(q.projectAutoCapture(p), updatedAt, actor, reason)
+	return formatAutoCaptureStatusForState(q.projectAutoCapture(p), hasError, hasWarning, updatedAt, actor, reason)
 }
 func formatAutoCaptureStatus(enabled bool, updatedAt, actor, reason string) (string, string, string) {
+	return formatAutoCaptureStatusForState(enabled, false, false, updatedAt, actor, reason)
+}
+func formatAutoCaptureStatusForState(enabled, hasError, hasWarning bool, updatedAt, actor, reason string) (string, string, string) {
 	ts := formatEventTimeLocal(updatedAt)
 	if enabled {
-		return "自动采集已开启 · 正常", ternary(ts != unknownEventTime, "开启于 "+ts+" · ", "") + "新会话将自动采集并异步提炼记忆。", "ok"
+		desc := ternary(ts != unknownEventTime, "开启于 "+ts+" · ", "") + "新会话将自动采集并异步提炼记忆。"
+		switch {
+		case hasError:
+			return "自动采集已开启 · 存在异常", desc, "fail"
+		case hasWarning:
+			return "自动采集已开启 · 待确认", desc, "warn"
+		default:
+			return "自动采集已开启 · 正常", desc, "ok"
+		}
 	}
 	why := ternary(actor == "system", "由系统暂停", ternary(reason == "user_disabled" || actor == "user", "由用户关闭", "原因未记录"))
 	return "自动采集已关闭", fmt.Sprintf("自动采集已暂停 · %s · %s；关闭期间的新会话不会自动采集，开启右侧开关可恢复。", ts, why), "neutral"
@@ -595,7 +606,9 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			})
 			return
 		}
-		title, desc, tone := q.autoCaptureStatus(p)
+		hasError := failed || publishFailed || q.DocumentError != "" || q.AutoCaptureError != ""
+		hasWarning := q.hasExtractionReminder() || p.PolicySyncUnconfirmed()
+		title, desc, tone := q.autoCaptureStatus(p, hasError, hasWarning)
 		statusDotRow(c, tok, "proj-capture-status-"+p.ID, title, desc, tone, func() {
 			kitui.Switch(c, tok, "proj-autosave-"+p.ID, &enabled, "", func() { a.changeProjectAutoCapture(q, p, enabled) }).Label("自动采集").Disabled(a.queueActionDisabled(q.AutoCaptureBusy))
 			kitui.SmallButton(c, tok, "刷新", kitui.IconRefresh, func() { a.LoadProjectQueue(q, p) }).Disabled(q.Loading || a.access.Busy)
@@ -608,7 +621,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			})
 			if q.ShowFilteredDetails {
 				for _, ev := range filtered {
-					kitui.Row(c, tok, kitui.RowOptions{Key: "proj-filter-event-" + ev.ID, Title: formatEventTimeLocal(ev.OccurredAt), Desc: ev.Reason, Control: func() { kitui.Badge(c, tok, ev.Rule, "warn") }})
+					kitui.Row(c, tok, kitui.RowOptions{Key: "proj-filter-event-" + ev.ID, Title: formatEventTimeLocal(ev.OccurredAt), Desc: normalizeFilteredDisplayText(ev.Reason), Control: func() { kitui.Badge(c, tok, ev.Rule, "warn") }})
 				}
 			}
 		}
@@ -641,7 +654,7 @@ func (a *Controller) projectQueueSection(c *ui.Context, p AccessProject) {
 			}
 			ui.Column(c.Key("proj-inbox-failure-item-" + p.ID)).FillWidth().Gap(0).Children(func() {
 				kitui.Row(c, tok, kitui.RowOptions{
-					Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("采集队列有 %d 项失败", q.InboxFailed), "最近采集失败"),
+					Key: "proj-inbox-failure-" + p.ID, Title: ternary(q.InboxFailed > 0, fmt.Sprintf("记忆提炼有 %d 项失败", q.InboxFailed), "最近记忆提炼失败"),
 					Error: q.InboxRetryError, LeadingAlignTop: true, Leading: func() { kitui.StatusDot(c, tok, "fail") },
 					DescExtra: func() { kitui.Text(c, tok, desc, kitui.RoleBody).FillWidth().MinWidth(0) },
 					Control: func() {

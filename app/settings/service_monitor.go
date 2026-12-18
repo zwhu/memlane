@@ -324,8 +324,46 @@ func formatMonitorHookErrorLine(e MonitorHookError) string {
 	return fmt.Sprintf("Hook 未记录（%s · %s）：%s", ternary(e.Kind != "", connectionName(e.Kind), "Agent"),
 		formatUnixTimeLocal(e.At), firstNonEmptyText(hookErrorSummary(&AgentHookError{ErrorType: e.ErrorType, Reason: e.Reason}), "未记录原因"))
 }
+func normalizeFilteredDisplayText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	// Replace legacy inline Markdown backticks like `*.key` with Chinese quotes
+	// so historical filter_event records render cleanly in plain-text UI.
+	for {
+		open := strings.IndexByte(s, '`')
+		if open < 0 {
+			break
+		}
+		rest := s[open+1:]
+		close := strings.IndexByte(rest, '`')
+		if close < 0 {
+			break
+		}
+		token := rest[:close]
+		prefix := strings.TrimRight(s[:open], " ")
+		suffix := strings.TrimLeft(rest[close+1:], " ")
+		s = prefix + "「" + token + "」" + suffix
+	}
+	s = strings.ReplaceAll(s, "已拦截未上传", "已拦截且未写入记忆库")
+	s = strings.ReplaceAll(s, "记录未上传", "记录未写入记忆库")
+	return s
+}
+
 func formatFilteredCaptureLine(ev api.CaptureFilterEvent) string {
-	return formatEventTimeLocal(ev.OccurredAt) + " · " + ev.Reason + ternary(ev.NextAction != "", " "+ev.NextAction, "")
+	reason := normalizeFilteredDisplayText(ev.Reason)
+	next := normalizeFilteredDisplayText(ev.NextAction)
+	if next == "" {
+		return formatEventTimeLocal(ev.OccurredAt) + " · " + reason
+	}
+	if reason != "" && !strings.HasSuffix(reason, "。") && !strings.HasSuffix(reason, "！") &&
+		!strings.HasSuffix(reason, "？") && !strings.HasSuffix(reason, "；") &&
+		!strings.HasSuffix(reason, ".") && !strings.HasSuffix(reason, "!") &&
+		!strings.HasSuffix(reason, "?") && !strings.HasSuffix(reason, ";") {
+		reason += "。"
+	}
+	return formatEventTimeLocal(ev.OccurredAt) + " · " + reason + next
 }
 func filteredCaptureDescription(events []api.CaptureFilterEvent) string {
 	if len(events) > 0 {

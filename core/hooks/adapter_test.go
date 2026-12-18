@@ -1577,7 +1577,7 @@ func TestCaptureFilterPatchTargetsAndSecrets(t *testing.T) {
 			reject(t, got.Blocked != (tc.rule != "") || got.Rule != tc.rule || got.Category != tc.category, "unexpected decision: %+v", got)
 			reject(t,
 				tc.category == "sensitive_path" && (got.Source != "apply_patch" ||
-					!strings.Contains(got.Reason, "TRAE CLI 补丁路径命中 `"+tc.rule+"`") ||
+					!strings.Contains(got.Reason, "TRAE CLI 补丁路径命中「"+tc.rule+"」") ||
 					!strings.Contains(got.Reason, "规则命中本身不足以确认补丁包含密钥")),
 				"unexpected reason: %+v", got)
 			for _, private := range []string{"certs/server.key", "tls/dev.pem", ".env.local", "/private/.netrc", "body stays local", "-----BEGIN PRIVATE KEY-----", token} {

@@ -366,7 +366,7 @@ func TestProjectInboxFailureShowsTrayAndManagementAlerts(t *testing.T) {
 	}
 	a.openProjectSettings(0)
 	tt.Frame()
-	require(t, tt.HasText("采集队列有 1 项失败"), "project management lost the anomaly")
+	require(t, tt.HasText("记忆提炼有 1 项失败"), "project management lost the anomaly")
 }
 
 func TestTrayAlertRevealsInboxFailure(t *testing.T) {
@@ -379,7 +379,7 @@ func TestTrayAlertRevealsInboxFailure(t *testing.T) {
 		a.openProjectQueueStatus(0)
 		tt.Frame()
 		require(t, !(a.page != "知识" || a.kind != "管理" || a.access.RevealQueueProject != ""), "tray alert did not open the project queue")
-		row, ok := tt.Find("采集队列有 1 项失败")
+		row, ok := tt.Find("记忆提炼有 1 项失败")
 		requiref(t, !(!ok || row.Y < 80 || row.Y+row.H > 820), "failure not visible after reveal: %+v", row)
 		q.Scroll.Y = 300
 		tt.Frame()

@@ -78,7 +78,7 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 	}
 	if rule := findSecret(in.Content); rule != "" {
 		result.Blocked, result.Rule, result.Category, result.Source = true, rule, "secret_value", "content"
-		result.Reason = label + " 记录内容命中敏感凭据规则（`" + rule + "`），已拦截未上传，原文保留在本机"
+		result.Reason = label + " 记录内容命中敏感凭据规则（" + rule + "），已拦截且未写入记忆库，原文保留在本机。"
 		result.NextAction = "请勿将真实密钥写入记忆库；如需保留普通说明，去除凭据后再记录。"
 		return result
 	}
@@ -99,8 +99,8 @@ func EvaluateCaptureFilter(in CaptureFilterInput) CaptureFilterResult {
 		return result
 	}
 	result.Blocked, result.Category = true, "sensitive_path"
-	result.Reason = label + " " + target + "命中 `" + result.Rule + "` 规则，记录保留在本机（规则命中本身不足以确认" + object + "包含密钥）"
-	result.NextAction = "如需确认内容，请在本机工作区检查对应文件；记录未上传，无需手动重试。"
+	result.Reason = label + " " + target + "命中「" + result.Rule + "」规则，记录保留在本机（规则命中本身不足以确认" + object + "包含密钥）。"
+	result.NextAction = "如需确认内容，请在本机工作区检查对应文件；记录未写入记忆库，无需手动重试。"
 	return result
 }
 

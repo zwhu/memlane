@@ -80,7 +80,7 @@ func TestProjectQueueBothTypesAndCompactPermissionFeedback(t *testing.T) {
 		t.Run(fmt.Sprint(wh), func(t *testing.T) {
 			a, q := projectQueueFixture()
 			tt := ui.NewTester(a.View, wh[0], wh[1])
-			assertHasText(t, tt, "Agent 访问权限", "消息与采集状态", "采集队列有 1 项失败", "有 2 条原始记录等待处理", "一键重试")
+			assertHasText(t, tt, "Agent 访问权限", "消息与采集状态", "自动采集已开启 · 存在异常", "记忆提炼有 1 项失败", "有 2 条原始记录等待处理", "一键重试")
 			fixtureImage(t, tt, fmt.Sprintf("project-settings-%dx%d-both", wh[0], wh[1]))
 			a.access.SavingAccess = map[string]string{"p/agent": "read"}
 			a.access.Busy = true
@@ -179,7 +179,7 @@ func TestProjectInboxShowsFailureAndRetriesThroughGateway(t *testing.T) {
 	drainReading(t, updates, func() bool { return !q.Loading })
 	requiref(t, !(q.InboxPending != 3 || q.InboxFailed != 2 || q.LastError != reason || q.DocumentError != ""), "queue did not load the gateway failure: pending=%d failed=%d reason=%q", q.InboxPending, q.InboxFailed, q.LastError)
 	tt := ui.NewTester(func(c *ui.Context) { a.projectQueueSection(c, p) }, 1200, 820)
-	assertHasText(t, tt, "采集队列有 2 项失败", reason, "一键重试", "自动采集")
+	assertHasText(t, tt, "记忆提炼有 2 项失败", reason, "一键重试", "自动采集")
 	clickProjectUI(t, tt, "一键重试")
 	require(t, q.InboxRetryBusy, "retry did not enter busy state")
 	a.RetryProjectInbox(q, p)
@@ -540,6 +540,10 @@ func TestCaptureStatusFormatting(t *testing.T) {
 	require(t, strings.Contains(desc, "由系统暂停"), desc)
 	title, desc, tone = formatAutoCaptureStatus(true, sampleStatusTime, "", "")
 	requiref(t, !(title != "自动采集已开启 · 正常" || tone != "ok" || !strings.Contains(desc, "开启于 "+local)), "%s / %s / %s", title, desc, tone)
+	title, _, tone = formatAutoCaptureStatusForState(true, true, false, sampleStatusTime, "", "")
+	requiref(t, title == "自动采集已开启 · 存在异常" && tone == "fail", "%s / %s", title, tone)
+	title, _, tone = formatAutoCaptureStatusForState(true, false, true, sampleStatusTime, "", "")
+	requiref(t, title == "自动采集已开启 · 待确认" && tone == "warn", "%s / %s", title, tone)
 	headline, detail, _ := formatInboxFailureUI("提炼服务连接超时", "", nil)
 	requiref(t, !(headline != "提炼服务连接超时" || !strings.Contains(detail, "时间未知") || !strings.Contains(detail, "一键重试")), "%s / %s", headline, detail)
 }
@@ -610,6 +614,7 @@ func TestProjectQueueShowsReadableFilterAndExpandableFailure(t *testing.T) {
 	q.RecentFailures = []api.InboxFailure{{ID: "failure-id-1", Attempts: 2, LastError: q.LastError,
 		ErrorCode: "engine_unavailable", Summary: "提炼服务暂时无法连接", LastErrorAt: sampleStatusTime}}
 	const reason = "TRAE CLI 补丁路径命中 `*.key` 规则，记录保留在本机（规则命中本身不足以确认补丁包含密钥）"
+	const normalizedReason = "TRAE CLI 补丁路径命中「*.key」规则，记录保留在本机（规则命中本身不足以确认补丁包含密钥）。"
 	q.FilteredCount = 2
 	q.RecentFiltered = []api.CaptureFilterEvent{
 		{ID: "filter-1", Rule: "*.key", Reason: reason, NextAction: "记录未上传，无需手动重试。", OccurredAt: sampleStatusTime},
@@ -622,7 +627,9 @@ func TestProjectQueueShowsReadableFilterAndExpandableFailure(t *testing.T) {
 		ui.Themed(c, homeTheme).Fill().Background(a.tokens().Bg).Children(func() { a.projectQueueSection(c, p) })
 	}, 1200, 820)
 	fixtureImage(t, tt, "capture-status-light")
-	assertHasText(t, tt, "自动采集已开启 · 正常", "因采集规则未采集", reason, formatEventTimeLocal(sampleStatusTime), "记录未上传，无需手动重试", "提炼服务暂时无法连接", "一键重试")
+	assertHasText(t, tt, "自动采集已开启 · 存在异常", "因采集规则未采集", normalizedReason+"记录未写入记忆库，无需手动重试。", formatEventTimeLocal(sampleStatusTime), "提炼服务暂时无法连接", "一键重试")
+	require(t, !tt.HasText("自动采集已开启 · 正常"), "alerted queue should not display healthy auto-capture title")
+	require(t, !tt.HasText("`*.key`") && !tt.HasText("记录未上传"), "legacy markdown backticks or cloud-upload phrasing leaked to UI")
 	for _, text := range []string{"failure-id-1", "engine_unavailable", "dial tcp", "certs/server.key", "-----BEGIN PRIVATE KEY-----"} {
 		requiref(t, !(tt.HasText(text)), "exposed %q in summary", text)
 	}
@@ -634,7 +641,7 @@ func TestProjectQueueShowsReadableFilterAndExpandableFailure(t *testing.T) {
 	q.ShowFilteredDetails = false
 	a.appearance = "dark"
 	tt.Frame()
-	require(t, !(!tt.HasText(reason) || !tt.HasText("提炼服务暂时无法连接")), "capture status is missing in dark appearance")
+	require(t, !(!tt.HasText(normalizedReason) || !tt.HasText("提炼服务暂时无法连接")), "capture status is missing in dark appearance")
 	fixtureImage(t, tt, "capture-status-dark")
 	q.InboxFailed, q.LastError = 0, ""
 	tt.Frame()
@@ -813,9 +820,9 @@ func TestProjectQueueFailureWrappedSubtitleAndTechDetailsSpacing(t *testing.T) {
 		tt := renderPage(a, appearance, 1200, 820)
 		headline, detail, tech := formatInboxFailureUI(q.LastError, q.LastErrorAt, q.RecentFailures)
 
-		autoTitle, ok := tt.Find("自动采集已开启 · 正常")
+		autoTitle, ok := tt.Find("自动采集已开启 · 存在异常")
 		require(t, ok, "missing auto-capture sibling title")
-		failTitle, ok := tt.Find("采集队列有 3 项失败")
+		failTitle, ok := tt.Find("记忆提炼有 3 项失败")
 		require(t, ok, "missing failure title")
 		failSub, ok := tt.Find(headline + " · " + detail)
 		require(t, ok, "missing failure subtitle")

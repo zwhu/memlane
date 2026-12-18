@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/zwhu/memlane/kit/agents"
 )
@@ -100,6 +101,10 @@ func executeTraeCompletion(ctx context.Context, opts ExecOptions, req *ParsedReq
 		return "", t.failure(err)
 	}
 	if !turn.finished {
+		if failure := traeExecStderrFailure(ctx, t); failure != nil {
+			opts.trace(TraceEvent{Event: "codex_turn_error", Code: failure.Code, WillRetry: false})
+			return "", failure
+		}
 		opts.trace(TraceEvent{Event: "codex_turn_error", Code: "codex_transport_closed", WillRetry: false})
 		return "", t.fault("codex_transport_closed")
 	}
@@ -404,7 +409,8 @@ func traeExecFailure(message string) *BridgeError {
 		"list of available models",
 		"model endpoint unavailable",
 		"model metadata unavailable",
-	):
+		"metadata could not be resolved",
+	) || (strings.Contains(lower, "model ") && strings.Contains(lower, " is unavailable")):
 		return fault("codex_model_unavailable", 502)
 	case containsAny(lower,
 		"output was too long",
@@ -428,6 +434,31 @@ func traeExecFailure(message string) *BridgeError {
 	default:
 		return fault("codex_model_failed")
 	}
+}
+
+func traeExecStderrFailure(ctx context.Context, t *transport) *BridgeError {
+	if t == nil || t.process == nil {
+		return nil
+	}
+	timer := time.NewTimer(200 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-t.process.drained:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+	msg := strings.TrimSpace(string(t.process.diagnostics()))
+	if msg == "" {
+		return nil
+	}
+	failure := traeExecFailure(msg)
+	// Preserve codex_transport_closed for unrecognized stderr output (e.g.
+	// benign warnings before a genuine crash) so retryable transport faults
+	// are not misclassified as permanent model failures.
+	if failure == nil || failure.Code == "codex_model_failed" {
+		return nil
+	}
+	return failure
 }
 
 func containsAny(s string, needles ...string) bool {

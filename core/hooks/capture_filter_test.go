@@ -1,6 +1,9 @@
 package hooks
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestCaptureFilterExplicitPathSurvivesPatchLikeReturn(t *testing.T) {
 	const patch = "*** Begin Patch\n*** Update File: safe.go\n@@\n-before\n+after\n*** End Patch"
@@ -150,5 +153,8 @@ func TestEvaluateCaptureFilterDoesNotBlockBenignSecretShellCommands(t *testing.T
 	})
 	if !got.Blocked || got.Category != "sensitive_path" {
 		t.Errorf("expected ~/.aws/credentials shell command to be blocked, got %+v", got)
+	}
+	if strings.Contains(got.Reason, "`") || strings.Contains(got.Reason, "未上传") || strings.Contains(got.NextAction, "未上传") || !strings.Contains(got.NextAction, "未写入记忆库") {
+		t.Errorf("unexpected filter copy: reason=%q next=%q", got.Reason, got.NextAction)
 	}
 }

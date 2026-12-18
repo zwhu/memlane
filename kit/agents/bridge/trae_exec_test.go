@@ -32,6 +32,14 @@ func (h cliHarness) traeExec() {
 	content, err := os.ReadFile(h.args[len(h.args)-2])
 	cliRequire(err == nil && decode(content, &schema) == nil)
 	cliRequire(h.input.Scan() && h.input.Text() == encodeJSON([]Message{{"user", "sample"}}) && !h.input.Scan() && h.input.Err() == nil)
+	switch h.scenario {
+	case "exec-stderr-model-unavailable":
+		_, _ = os.Stderr.WriteString("Error: thread/start: thread/start failed: model `DeepSeek-V4.1-Flash` is unavailable because its metadata could not be resolved (code -32600)\n")
+		os.Exit(1)
+	case "exec-stderr-benign-crash":
+		_, _ = os.Stderr.WriteString("WARN: starting isolated worker\n")
+		os.Exit(1)
+	}
 	cliEmit(map[string]any{"type": "thread.started", "thread_id": "thread"})
 	cliEmit(map[string]any{"type": "item.completed", "item": map[string]any{"type": "error", "message": "Code Mode is unavailable because code-mode host is disabled."}})
 	cliEmit(map[string]any{"type": "turn.started"})
@@ -87,6 +95,7 @@ func TestTraeExecCompletion(t *testing.T) {
 		{"tools-not-isolated", "traex_tools_not_isolated", false},
 		{"marketplace-warning", "", false}, {"reconnect-recover", "", false},
 		{"upstream-error", "codex_upstream_error", false}, {"rate-limited", "codex_rate_limited", false},
+		{"stderr-model-unavailable", "codex_model_unavailable", false}, {"stderr-benign-crash", "codex_transport_closed", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, _ := cliOptions(t, "traex", "exec-"+tc.name)
@@ -139,6 +148,7 @@ func TestTraeExecFailureClassification(t *testing.T) {
 		{"upstream_timeout", "Model response timeout, please try again later.", "codex_upstream_error", 502, FaultUnavailable},
 		{"upstream_504", "server returned 504 Gateway Timeout", "codex_upstream_error", 502, FaultUnavailable},
 		{"model_not_found", "Please check the list of available models and try again.", "codex_model_unavailable", 502, FaultUnavailable},
+		{"model_metadata_unresolved", "Error: thread/start: thread/start failed: model `DeepSeek-V4.1-Flash` is unavailable because its metadata could not be resolved (code -32600)", "codex_model_unavailable", 502, FaultUnavailable},
 		{"output_limit", "The model's output was too long. Ask it to continue in shorter sections.", "codex_output_limit", 502, FaultModelFailed},
 		{"schema_unsupported", "strict structured output failed", "codex_schema_unsupported", 400, FaultSchemaUnsupported},
 		{"invalid_request", "This request was blocked due to a misalignment policy violation.", "codex_request_invalid", 400, FaultModelFailed},
