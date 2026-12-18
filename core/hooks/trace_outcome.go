@@ -150,9 +150,36 @@ func IsSelfCaptureTool(name string) bool {
 	return false
 }
 
+// CanonicalToolName normalizes a tool name for cross-host matching by stripping
+// namespace prefixes (mcp__<srv>__, dot, colon), lowercasing ASCII, and removing
+// underscores and hyphens so snake_case, CamelCase, and kebab-case variants match.
+func CanonicalToolName(name string) string {
+	key := traceName(name)
+	if key == "" {
+		return ""
+	}
+	if idx := strings.LastIndex(key, "__"); idx >= 0 {
+		key = key[idx+2:]
+	}
+	if idx := strings.LastIndexAny(key, ".:"); idx >= 0 {
+		key = key[idx+1:]
+	}
+	if !strings.ContainsAny(key, "_-") {
+		return key
+	}
+	var b strings.Builder
+	b.Grow(len(key))
+	for i := 0; i < len(key); i++ {
+		if key[i] != '_' && key[i] != '-' {
+			b.WriteByte(key[i])
+		}
+	}
+	return b.String()
+}
+
 func IsShellTraceTool(name string) bool {
-	switch traceName(name) {
-	case "bash", "shell", "exec_command", "run_command", "terminal", "commandexecution":
+	switch CanonicalToolName(name) {
+	case "bash", "shell", "shellcommand", "localshell", "execcommand", "runcommand", "runterminalcmd", "terminal", "terminalexec", "commandexecution":
 		return true
 	}
 	return false

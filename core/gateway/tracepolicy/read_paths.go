@@ -35,27 +35,35 @@ type ExecCommandCall struct {
 }
 
 var directReadTraceTools = map[string]struct{}{
-	"read_file":        {},
-	"read":             {},
-	"view_file":        {},
-	"get_file_content": {},
-	"file_read":        {},
-	"open_file":        {},
-	"notebook_read":    {},
-	"notebookread":     {},
-	"view_code_item":   {},
+	"readfile":        {},
+	"readfiles":       {},
+	"read":            {},
+	"viewfile":        {},
+	"viewfiles":       {},
+	"viewfilecontent": {},
+	"readfilecontent": {},
+	"getfilecontent":  {},
+	"getfile":         {},
+	"fileread":        {},
+	"openfile":        {},
+	"notebookread":    {},
+	"viewcodeitem":    {},
 }
 
 var directReadPathKeys = map[string]bool{
 	"path": true, "file_path": true, "filepath": true,
 	"target_file": true, "targetfile": true,
+	"target_path": true, "targetpath": true,
 	"file": true, "filename": true,
 	"absolute_path": true, "absolutepath": true,
+	"abs_path": true, "abspath": true,
+	"file_uri": true, "fileuri": true, "uri": true,
 	"notebook_path": true, "notebookpath": true,
 }
 
 var directReadPathListKeys = map[string]bool{
-	"paths": true, "file_paths": true, "files": true,
+	"paths": true, "file_paths": true, "filepaths": true,
+	"files": true, "items": true, "targets": true,
 }
 
 var directReadEnvelopeKeys = map[string]bool{
@@ -66,32 +74,103 @@ var directReadEnvelopeKeys = map[string]bool{
 var directReadSedRule = traceArgRule{separator: true}
 
 func normalizeReadToolName(name string) string {
-	key := hooks.TraceCommandKey(name)
-	if key == "" {
-		return ""
-	}
-	if idx := strings.LastIndex(key, "__"); idx >= 0 {
-		key = key[idx+2:]
-	}
-	if idx := strings.LastIndexAny(key, ".:"); idx >= 0 {
-		key = key[idx+1:]
-	}
-	return key
+	return hooks.CanonicalToolName(name)
 }
 
 // IsDirectReadTool reports whether name is a whitelisted native direct file
-// read tool (stripping mcp__<srv>__, dot, and colon namespace prefixes).
+// read tool (stripping namespace prefixes and ignoring case/underscores/hyphens).
 func IsDirectReadTool(name string) bool {
 	_, ok := directReadTraceTools[normalizeReadToolName(name)]
 	return ok
 }
 
-// ExtractShellDirectReadPaths parses a single literal stateless shell command
-// using hooks.LiteralTraceArgv (rejecting pipes, redirects, subshells, globs,
-// variables, tildes, and compound chains) and returns the raw file operands
-// for cat, nl, head, tail, bat, or `sed -n <print-expr> <files...>`.
+// ExtractShellDirectReadPaths parses a literal stateless shell read command
+// (cat, nl, head, tail, bat, or `sed -n [-e] <print-expr> <files...>`),
+// optionally piped into pure read-only slicing/numbering filters
+// (head, tail, sed -n <print-expr>, nl, cat), while rejecting redirects,
+// subshells, globs, variables, tildes, compound chains, and non-read pipes.
 func ExtractShellDirectReadPaths(cmdText string) []string {
-	argv, ok := hooks.LiteralTraceArgv(cmdText)
+	stages, ok := splitSafeShellReadPipeline(cmdText)
+	if !ok || len(stages) == 0 {
+		return nil
+	}
+	operands := extractSingleShellReadStage(stages[0])
+	if len(operands) == 0 {
+		return nil
+	}
+	for _, filterStage := range stages[1:] {
+		if !isSafeReadOnlyPipeFilter(filterStage) {
+			return nil
+		}
+	}
+	return operands
+}
+
+// splitSafeShellReadPipeline splits cmdText on unquoted single `|` tokens
+// while rejecting `||`, redirects, compound operators, subshells, etc.
+func splitSafeShellReadPipeline(cmdText string) ([]string, bool) {
+	trimmed := strings.TrimSpace(cmdText)
+	if trimmed == "" {
+		return nil, false
+	}
+	var stages []string
+	var cur strings.Builder
+	var quote byte
+	escaped := false
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if escaped {
+			cur.WriteByte(ch)
+			escaped = false
+			continue
+		}
+		if quote != '\'' && ch == '\\' {
+			cur.WriteByte(ch)
+			escaped = true
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			cur.WriteByte(ch)
+			continue
+		}
+		if ch == '|' {
+			if i+1 < len(trimmed) && trimmed[i+1] == '|' {
+				return nil, false // reject logical OR ||
+			}
+			part := strings.TrimSpace(cur.String())
+			if part == "" {
+				return nil, false
+			}
+			stages = append(stages, part)
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if quote != 0 || escaped {
+		return nil, false
+	}
+	last := strings.TrimSpace(cur.String())
+	if last == "" {
+		return nil, false
+	}
+	stages = append(stages, last)
+	if len(stages) > 4 {
+		return nil, false
+	}
+	return stages, true
+}
+
+func extractSingleShellReadStage(stage string) []string {
+	argv, ok := hooks.LiteralTraceArgv(stage)
 	if !ok || len(argv) == 0 {
 		return nil
 	}
@@ -115,16 +194,48 @@ func ExtractShellDirectReadPaths(cmdText string) []string {
 		}
 		return operands
 	case "sed":
-		if len(args) < 3 || args[0] != "-n" || !traceSedPrint.MatchString(args[1]) {
+		exprIdx := 1
+		if len(args) >= 4 && args[0] == "-n" && args[1] == "-e" {
+			exprIdx = 2
+		}
+		if len(args) < exprIdx+2 || args[0] != "-n" || !traceSedPrint.MatchString(args[exprIdx]) {
 			return nil
 		}
-		operands, _, valid := directReadSedRule.parse(args[2:])
+		operands, _, valid := directReadSedRule.parse(args[exprIdx+1:])
 		if !valid || !tracePaths(operands, 1, 0) {
 			return nil
 		}
 		return operands
 	default:
 		return nil
+	}
+}
+
+func isSafeReadOnlyPipeFilter(stage string) bool {
+	argv, ok := hooks.LiteralTraceArgv(stage)
+	if !ok || len(argv) == 0 {
+		return false
+	}
+	argv = unwrapSafeReadShellPrefix(argv)
+	if len(argv) == 0 {
+		return false
+	}
+	name, args := traceExecutable(argv[0]), argv[1:]
+	switch name {
+	case "head", "tail", "nl", "cat":
+		rule := traceFileCommands[name]
+		operands, _, valid := rule.options.parse(args)
+		return valid && len(operands) == 0
+	case "sed":
+		if len(args) == 2 && args[0] == "-n" && traceSedPrint.MatchString(args[1]) {
+			return true
+		}
+		if len(args) == 3 && args[0] == "-n" && args[1] == "-e" && traceSedPrint.MatchString(args[2]) {
+			return true
+		}
+		return false
+	default:
+		return false
 	}
 }
 
@@ -307,8 +418,26 @@ func extractTraceCWD(fields map[string]any) string {
 	return extractLayerCWD(fields)
 }
 
+func normalizeRawReadPathValue(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if rest, ok := strings.CutPrefix(trimmed, "file://"); ok {
+		if strings.HasPrefix(rest, "/") {
+			return rest
+		}
+	}
+	return trimmed
+}
+
 func extractTraceReadPathArgs(fields map[string]any) []string {
 	var paths []string
+	addPath := func(raw string) {
+		if normalized := normalizeRawReadPathValue(raw); normalized != "" {
+			paths = append(paths, normalized)
+		}
+	}
 	var visit func(layer map[string]any, depth int)
 	visit = func(layer map[string]any, depth int) {
 		for _, key := range slices.Sorted(maps.Keys(layer)) {
@@ -318,9 +447,7 @@ func extractTraceReadPathArgs(fields map[string]any) []string {
 			case string:
 				switch {
 				case directReadPathKeys[name]:
-					if trimmed := strings.TrimSpace(value); trimmed != "" {
-						paths = append(paths, trimmed)
-					}
+					addPath(value)
 				case directReadEnvelopeKeys[name] && depth == 0:
 					var nested map[string]any
 					if json.Unmarshal([]byte(value), &nested) == nil {
@@ -330,9 +457,12 @@ func extractTraceReadPathArgs(fields map[string]any) []string {
 			case []any:
 				if directReadPathListKeys[name] {
 					for _, item := range value {
-						if text, ok := item.(string); ok {
-							if trimmed := strings.TrimSpace(text); trimmed != "" {
-								paths = append(paths, trimmed)
+						switch entry := item.(type) {
+						case string:
+							addPath(entry)
+						case map[string]any:
+							if depth < 2 {
+								visit(entry, depth+1)
 							}
 						}
 					}
@@ -340,9 +470,7 @@ func extractTraceReadPathArgs(fields map[string]any) []string {
 			case []string:
 				if directReadPathListKeys[name] {
 					for _, text := range value {
-						if trimmed := strings.TrimSpace(text); trimmed != "" {
-							paths = append(paths, trimmed)
-						}
+						addPath(text)
 					}
 				}
 			case map[string]any:

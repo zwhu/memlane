@@ -838,7 +838,10 @@ func TestDocReadsDirRootKeyDedupAndGitIgnoreAncestorFolding(t *testing.T) {
 
 	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
 
-	// 1. Verify [P1-1]: dirs["docs"] deduplicates parent + 2 subagents by rootKey -> all counts == 1.
+	// 1. Verify [P1-1]: dirs["docs"] and ActiveSessions deduplicate parent + 2 subagents by rootKey -> all counts == 1.
+	if resp.ActiveSessions30d != 1 || resp.ActiveSessions90d != 1 {
+		t.Fatalf("expected active sessions deduplicated by rootKey == 1, got (30d:%d, 90d:%d)", resp.ActiveSessions30d, resp.ActiveSessions90d)
+	}
 	dirByPath := make(map[string]docReadDirSummary, len(resp.Dirs))
 	for _, d := range resp.Dirs {
 		dirByPath[d.Path] = d
@@ -882,4 +885,140 @@ func TestDocReadsDirRootKeyDedupAndGitIgnoreAncestorFolding(t *testing.T) {
 		t.Fatal("historical .worktrees/x/AGENTS.md must be hard-excluded")
 	}
 	manage(t, s, http.MethodGet, "/api/projects/p-doc/doc-reads/sessions?path=.worktrees/x/AGENTS.md", "", http.StatusBadRequest)
+}
+
+func TestDocReadsUnifiedRootSessionContractAcrossAgents(t *testing.T) {
+	repoDir := t.TempDir()
+	must(t, os.MkdirAll(filepath.Join(repoDir, "docs"), 0o755))
+	must(t, os.WriteFile(filepath.Join(repoDir, "AGENTS.md"), []byte("# agents\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "sub-only.md"), []byte("# sub\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "grandchild.md"), []byte("# gc\n"), 0o644))
+	must(t, os.WriteFile(filepath.Join(repoDir, "docs", "orphan.md"), []byte("# orphan\n"), 0o644))
+
+	s, store := seedDocReadsTestEnv(t, repoDir)
+	ctx := t.Context()
+	nowUTC := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	s.docReads.now = func() time.Time { return nowUTC }
+	nowStr := nowUTC.Format(time.RFC3339)
+
+	must(t, store.WriteTx(ctx, func(tx *sql.Tx) error {
+		seed := func(entryID, sid, agentID, parentSID, rootSID string, isTop int, metaJSON string) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO messages(
+				entry_id,capture_key,native_idem_key,dataset_id,project_id,session_id,agent_id,user_id,
+				kind,delivery_purpose,archive_state,auxiliary_kind,capture_phase,extract_phase,session_end_phase,
+				extract_result_unknown,extract_batch_id,extract_attempt_id,extract_ready_at,
+				payload_json,meta_json,event_at,updated_at
+			) VALUES(?,?,?,'ds-doc','p-doc',?,?,'u-1',
+				'capture_qa','archive_only','available','','saved','not_required','',0,'','','',
+				'{"content":{"question":"q","answer":"a"}}',?,?,?)`,
+				entryID, "ck-"+entryID, "ck-"+entryID, sid, agentID, metaJSON, nowStr, nowStr); err != nil {
+				return err
+			}
+			if err := domain.RecomputeSessionSummaryTx(ctx, tx, "ds-doc", sid); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx,
+				`UPDATE sessions SET parent_session_id=?, root_session_id=?, is_top_level=?
+				 WHERE dataset_id='ds-doc' AND session_id=? AND agent_id=?`,
+				parentSID, rootSID, isTop, sid, agentID)
+			return err
+		}
+
+		// 1. TraeX/Codex 1-level subagent: root + child both read AGENTS.md; child also reads docs/sub-only.md.
+		if err := seed("tx-root", "tx-root-1", "traex", "", "tx-root-1", 1,
+			`{"archive_title":"TraeX Root","read_paths":["AGENTS.md"]}`); err != nil {
+			return err
+		}
+		if err := seed("tx-sub", "tx-sub-1", "traex", "tx-root-1", "tx-root-1", 0,
+			`{"archive_title":"TraeX Sub","archive_parent_id":"tx-root-1","read_paths":["AGENTS.md","docs/sub-only.md"]}`); err != nil {
+			return err
+		}
+
+		// 2. Antigravity multi-level subagents (root -> child -> grandchild) + subagent_read_paths on root.
+		if err := seed("agy-root", "agy-root-1", "antigravity", "", "agy-root-1", 1,
+			`{"archive_title":"AGY Root","read_paths":["AGENTS.md"],"subagent_read_paths":["AGENTS.md"]}`); err != nil {
+			return err
+		}
+		if err := seed("agy-child", "agy-child-1", "antigravity", "agy-root-1", "agy-root-1", 0,
+			`{"archive_title":"AGY Child","archive_parent_id":"agy-root-1","read_paths":["AGENTS.md"]}`); err != nil {
+			return err
+		}
+		if err := seed("agy-grand", "agy-grand-1", "antigravity", "agy-child-1", "agy-root-1", 0,
+			`{"archive_title":"AGY Grandchild","archive_parent_id":"agy-child-1","read_paths":["AGENTS.md","docs/grandchild.md"]}`); err != nil {
+			return err
+		}
+
+		// 3. Orphan subagent whose parent session does not exist (like traex standalone review subagent).
+		return seed("tx-orphan", "tx-orphan-1", "traex", "missing-parent", "tx-orphan-1", 0,
+			`{"archive_title":"Orphan Review","archive_parent_id":"missing-parent","read_paths":["docs/orphan.md"]}`)
+	}))
+
+	resp := manageJSON[docReadsResponse](t, s, http.MethodGet, "/api/projects/p-doc/doc-reads?tz_offset_min=0", "", http.StatusOK)
+
+	// Total active root sessions: tx-root-1 + agy-root-1 + tx-orphan-1 = 3 (NOT 6!).
+	if resp.ActiveSessions30d != 3 || resp.ActiveSessions90d != 3 {
+		t.Fatalf("active sessions = (30d:%d, 90d:%d), want (3, 3)", resp.ActiveSessions30d, resp.ActiveSessions90d)
+	}
+
+	byPath := make(map[string]docReadItem, len(resp.Items))
+	for _, it := range resp.Items {
+		byPath[it.Path] = it
+	}
+	// AGENTS.md was read by tx-root+tx-sub and agy-root+agy-child+agy-grand -> collapsed to 2 root sessions.
+	if it := byPath["AGENTS.md"]; it.Sessions30d != 2 || it.Sessions90d != 2 || it.RootSessionCount != 2 || it.DailySessions[90] != 2 {
+		t.Fatalf("AGENTS.md counts mismatch: %+v", it)
+	}
+	// docs/sub-only.md read only by tx-sub-1 -> 1 root session (tx-root-1).
+	if it := byPath["docs/sub-only.md"]; it.Sessions30d != 1 || it.DailySessions[90] != 1 {
+		t.Fatalf("docs/sub-only.md counts mismatch: %+v", it)
+	}
+	// docs/grandchild.md read only by agy-grand-1 -> 1 root session (agy-root-1).
+	if it := byPath["docs/grandchild.md"]; it.Sessions30d != 1 || it.DailySessions[90] != 1 {
+		t.Fatalf("docs/grandchild.md counts mismatch: %+v", it)
+	}
+	// docs/orphan.md read by orphan subagent -> falls back to tx-orphan-1 -> 1 session.
+	if it := byPath["docs/orphan.md"]; it.Sessions30d != 1 || it.DailySessions[90] != 1 {
+		t.Fatalf("docs/orphan.md counts mismatch: %+v", it)
+	}
+
+	// Verify docs/ dir summary == 3 (tx-root-1, agy-root-1, tx-orphan-1), matching ActiveSessions30d.
+	var docsDir docReadDirSummary
+	for _, d := range resp.Dirs {
+		if d.Path == "docs" {
+			docsDir = d
+		}
+	}
+	if docsDir.Sessions30d != 3 || docsDir.RootSessionCount != 3 || docsDir.DailySessions[90] != 3 {
+		t.Fatalf("docs dir summary mismatch: %+v", docsDir)
+	}
+
+	// Verify L2 /doc-reads/sessions matches L1 1:1 for every case.
+	sessAgents := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=AGENTS.md&tz_offset_min=0", "", http.StatusOK)
+	if sessAgents.Total != 2 || len(sessAgents.Items) != 2 {
+		t.Fatalf("L2 AGENTS.md = %+v, want total=2", sessAgents)
+	}
+	for _, si := range sessAgents.Items {
+		if si.IsSubagent || si.ViaSubagent || len(si.ReadTurns) != 1 || si.ReadTurns[0] != 1 {
+			t.Fatalf("L2 AGENTS.md expected direct root session with turn 1, got %+v", si)
+		}
+	}
+
+	sessSubOnly := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=docs/sub-only.md&tz_offset_min=0", "", http.StatusOK)
+	if sessSubOnly.Total != 1 || len(sessSubOnly.Items) != 1 || sessSubOnly.Items[0].SessionID != "tx-root-1" || !sessSubOnly.Items[0].ViaSubagent || len(sessSubOnly.Items[0].ReadTurns) != 0 {
+		t.Fatalf("L2 docs/sub-only.md = %+v, want collapsed to tx-root-1 with ViaSubagent=true", sessSubOnly)
+	}
+
+	sessGrand := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=docs/grandchild.md&tz_offset_min=0", "", http.StatusOK)
+	if sessGrand.Total != 1 || len(sessGrand.Items) != 1 || sessGrand.Items[0].SessionID != "agy-root-1" || !sessGrand.Items[0].ViaSubagent {
+		t.Fatalf("L2 docs/grandchild.md = %+v, want collapsed to agy-root-1 with ViaSubagent=true", sessGrand)
+	}
+
+	sessOrphan := manageJSON[docReadSessionsResponse](t, s, http.MethodGet,
+		"/api/projects/p-doc/doc-reads/sessions?path=docs/orphan.md&tz_offset_min=0", "", http.StatusOK)
+	if sessOrphan.Total != 1 || len(sessOrphan.Items) != 1 || sessOrphan.Items[0].SessionID != "tx-orphan-1" || !sessOrphan.Items[0].IsSubagent || sessOrphan.Items[0].ViaSubagent {
+		t.Fatalf("L2 docs/orphan.md = %+v, want fallback to orphan subagent tx-orphan-1 with IsSubagent=true", sessOrphan)
+	}
 }

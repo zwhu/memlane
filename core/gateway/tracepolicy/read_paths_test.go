@@ -74,13 +74,20 @@ func TestExtractShellDirectReadPaths(t *testing.T) {
 		{"bat plain", "/opt/homebrew/bin/bat --plain -n README.md", []string{"README.md"}},
 		{"sed print range", "sed -n '1,120p' docs/architecture/boundaries.md", []string{"docs/architecture/boundaries.md"}},
 		{"sed print single line", "sed -n 42p AGENTS.md", []string{"AGENTS.md"}},
+		{"sed -n -e print range", "sed -n -e '1,80p' AGENTS.md", []string{"AGENTS.md"}},
 		{"safe env prefix", "LANG=C cat AGENTS.md", []string{"AGENTS.md"}},
 		{"safe env command", "env LANG=C cat AGENTS.md", []string{"AGENTS.md"}},
+		{"safe read-only pipe cat|head", "cat AGENTS.md | head -n 10", []string{"AGENTS.md"}},
+		{"safe read-only pipe nl|sed", "nl -ba docs/roadmap.md | sed -n '1,120p'", []string{"docs/roadmap.md"}},
+		{"safe read-only pipe cat|tail|head", "cat docs/a.md | tail -n +10 | head -n 40", []string{"docs/a.md"}},
 		// Rejections:
 		{"env -C rejected", "env -C /other cat AGENTS.md", nil},
 		{"redirect rejected", "cat > out.txt", nil},
 		{"heredoc rejected", "cat <<EOF", nil},
-		{"pipe rejected", "cat AGENTS.md | head -n 10", nil},
+		{"pipe to grep rejected", "cat AGENTS.md | grep foo", nil},
+		{"pipe to tee rejected", "cat AGENTS.md | tee out.txt", nil},
+		{"pipe to wc rejected", "cat AGENTS.md | wc -l", nil},
+		{"logical OR rejected", "cat AGENTS.md || true", nil},
 		{"compound cd rejected", "cd app && cat AGENTS.md", nil},
 		{"glob rejected", "cat docs/*.md", nil},
 		{"tilde rejected", "cat ~/.aws/credentials", nil},
@@ -274,5 +281,73 @@ func TestExtractTraceDirectReadPathsExecJSONAndCWDPriority(t *testing.T) {
 	got = ExtractTraceDirectReadPaths(shellFields, shellCmd, "/repo", proj)
 	if !slices.Equal(got, []string{"app/AGENTS.md"}) {
 		t.Fatalf("inner workdir priority = %v, want [app/AGENTS.md]", got)
+	}
+}
+
+func TestExtractTraceDirectReadPathsCamelCaseToolsAndTraeRunCommand(t *testing.T) {
+	proj := func(rawPath, cwd string) (string, bool) {
+		if strings.HasPrefix(rawPath, "/repo/") {
+			return strings.TrimPrefix(rawPath, "/repo/"), true
+		}
+		if cwd == "/repo" && !strings.HasPrefix(rawPath, "/") {
+			return rawPath, true
+		}
+		return "", false
+	}
+
+	// 1. TRAE CN RunCommand invoking literal cat on a Chinese filename.
+	traeRunCmd := map[string]any{
+		"origin_function": "RunCommand",
+		"method_params": map[string]any{
+			"command":     "cat 'docs/15-保底组页面.md'",
+			"description": "完整阅读保底组页面设计文档",
+			"cwd":         "/repo",
+		},
+	}
+	cmd := hooks.ResolveTraceCommand(traeRunCmd)
+	got := ExtractTraceDirectReadPaths(traeRunCmd, cmd, "", proj)
+	if !slices.Equal(got, []string{"docs/15-保底组页面.md"}) {
+		t.Fatalf("TRAE CN RunCommand cat = %v, want [docs/15-保底组页面.md]", got)
+	}
+
+	// 2. Namespaced functions.Shell invoking cat.
+	fnShell := map[string]any{
+		"origin_function": "functions.Shell",
+		"method_params": map[string]any{
+			"command": "cat 'docs/15-保底组页面.md'",
+			"cwd":     "/repo",
+		},
+	}
+	cmd = hooks.ResolveTraceCommand(fnShell)
+	got = ExtractTraceDirectReadPaths(fnShell, cmd, "", proj)
+	if !slices.Equal(got, []string{"docs/15-保底组页面.md"}) {
+		t.Fatalf("functions.Shell cat = %v, want [docs/15-保底组页面.md]", got)
+	}
+
+	// 3. CamelCase direct read tools (ReadFile / ViewFile) & batch object arrays (ViewFiles) & file:// URI.
+	for _, toolName := range []string{"ReadFile", "ViewFile"} {
+		fields := map[string]any{
+			"origin_function": toolName,
+			"method_params": map[string]any{
+				"file_path": "/repo/docs/11-复合Field开发指南.md",
+			},
+		}
+		got = ExtractTraceDirectReadPaths(fields, hooks.TraceCommand{}, "/repo", proj)
+		if !slices.Equal(got, []string{"docs/11-复合Field开发指南.md"}) {
+			t.Fatalf("%s direct read = %v, want [docs/11-复合Field开发指南.md]", toolName, got)
+		}
+	}
+	batchFields := map[string]any{
+		"origin_function": "ViewFiles",
+		"method_params": map[string]any{
+			"files": []any{
+				map[string]any{"path": "docs/a.md", "start_line": 1},
+				map[string]any{"file_uri": "file:///repo/docs/b.md"},
+			},
+		},
+	}
+	got = ExtractTraceDirectReadPaths(batchFields, hooks.TraceCommand{}, "/repo", proj)
+	if !slices.Equal(got, []string{"docs/a.md", "docs/b.md"}) {
+		t.Fatalf("ViewFiles object array = %v, want [docs/a.md docs/b.md]", got)
 	}
 }

@@ -634,12 +634,15 @@ func (r traceCommandRule) accepts(args []string) bool {
 }
 
 var traceLineCountOptions = map[string]func(string) bool{"-n": traceInteger.MatchString}
+var traceTailLineCountOptions = map[string]func(string) bool{"-n": func(v string) bool {
+	return traceInteger.MatchString(strings.TrimPrefix(v, "+"))
+}}
 
 var traceFileCommands = map[string]traceCommandRule{
 	"cat":   {options: traceArgRule{short: "nbs", separator: true}, minimum: 1},
 	"nl":    {options: traceArgRule{flags: "-ba", values: map[string]func(string) bool{"-b": func(v string) bool { return v == "a" }}}, minimum: 1},
 	"head":  {options: traceArgRule{numberFlag: true, values: traceLineCountOptions}, minimum: 1},
-	"tail":  {options: traceArgRule{numberFlag: true, values: traceLineCountOptions}, minimum: 1},
+	"tail":  {options: traceArgRule{numberFlag: true, values: traceTailLineCountOptions}, minimum: 1},
 	"ls":    {options: traceArgRule{short: "aAlh1FRStrd"}},
 	"tree":  {options: traceArgRule{values: map[string]func(string) bool{"-L": traceInteger.MatchString}}},
 	"wc":    {options: traceArgRule{short: "lwc"}},

@@ -296,8 +296,11 @@ func traceOutputBudget(fields map[string]any, command traceCommandInfo) (budget,
 		return 2048, 2
 	}
 	name := strings.ToLower(strings.TrimSpace(traceTool(fields)))
-	switch name {
-	case "read_file", "read", "view_file", "get_file_content", "file_read", "open_file", "notebook_read", "notebookread", "view_code_item", "search", "grep", "rg", "find", "ls", "list_directory", "view_image":
+	if IsDirectReadTool(name) {
+		return 1024, 3
+	}
+	switch hooks.CanonicalToolName(name) {
+	case "search", "grep", "rg", "find", "ls", "listdirectory", "viewimage":
 		return 1024, 3
 	}
 	if hooks.IsShellTraceTool(name) {

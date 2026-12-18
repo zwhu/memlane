@@ -138,7 +138,7 @@ func TestTraceOutcomePreservesEventTimeAndToolSpelling(t *testing.T) {
 }
 
 func TestIsShellTraceToolRecognizesCommandExecution(t *testing.T) {
-	for _, name := range []string{"bash", "shell", "exec_command", "run_command", "terminal", "commandExecution", "commandexecution"} {
+	for _, name := range []string{"bash", "shell", "exec_command", "ExecCommand", "execcommand", "run_command", "RunCommand", "runcommand", "terminal", "commandExecution", "commandexecution"} {
 		if !IsShellTraceTool(name) {
 			t.Errorf("IsShellTraceTool(%q) = false, want true", name)
 		}

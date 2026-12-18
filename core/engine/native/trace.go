@@ -30,7 +30,7 @@ var (
 	exploreTools = wordSet(`glob grep ls notebookread read webfetch websearch read_file view view_file list list_files search
 search_files web_search web_fetch find get_file_content`)
 	changeTools           = wordSet(`edit multiedit notebookedit write edit_file write_file apply_patch patch replace replace_in_file create_file delete_file update_file`)
-	shellTools            = wordSet(`bash shell exec exec_command run_command terminal terminal_exec powershell command`)
+	shellTools            = wordSet(`bash shell shell_command shellcommand local_shell localshell exec exec_command execcommand run_command runcommand run_terminal_cmd runterminalcmd terminal terminal_exec terminalexec powershell command`)
 	readOnlyPrograms      = wordSet(`[ ag awk basename bat cat cmp column comm cut date df diff dirname du egrep env exa eza fd fgrep file find grep head hexdump hostname id jq less ll locate look ls lsof md5sum mdfind more nl od printenv printf ps pwd readlink realpath rev rg sha256sum shasum sort stat strings tac tail test top tr tree type uname uniq wc whereis which whoami xxd yq gofmt`)
 	fileModifyingPrograms = wordSet(`bzip2 chgrp chmod chown cp dd gunzip gzip install ln mkdir mv patch rm rmdir rsync shred sqlite3 tar tee touch truncate unzip xz zip apply_patch`)
 	readOnlyGit           = wordSet(`blame cat-file check-ignore config count-objects describe diff diff-index diff-tree for-each-ref grep help log ls-files ls-tree merge-base name-rev reflog remote rev-list rev-parse shortlog show status var version`)

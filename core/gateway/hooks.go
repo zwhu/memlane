@@ -1023,10 +1023,18 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 				} else if len(aliases) == 1 && tracepolicy.IsDirectReadTool(tracepolicy.ToolName(normalized)) {
 					defaultCWD = aliases[0]
 				}
-				if readPaths := tracepolicy.ExtractTraceDirectReadPaths(normalized, command, defaultCWD, func(rawPath, cwd string) (string, bool) {
+				readPaths := tracepolicy.ExtractTraceDirectReadPaths(normalized, command, defaultCWD, func(rawPath, cwd string) (string, bool) {
 					return domain.ProjectRelativeReadPath(rawPath, cwd, aliases)
-				}); len(readPaths) > 0 {
+				})
+				if len(readPaths) > 0 {
 					s.turnReads.recordReads(agent.ID, req.SessionID, p.DatasetID, traceTurnID, readPaths)
+				}
+				if hookDebugLoggingEnabled() {
+					toolName := tracepolicy.ToolName(normalized)
+					log.Printf("hook trace read diagnostic: host=%s tool=%q canonical=%q shell=%t direct_read=%t read_count=%d param_keys=%v",
+						agent.Kind, toolName, hooks.CanonicalToolName(toolName),
+						hooks.IsShellTraceTool(toolName), tracepolicy.IsDirectReadTool(toolName),
+						len(readPaths), sanitizedParamKeys(normalized))
 				}
 			}
 		}
@@ -1097,6 +1105,17 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, agent domain.Age
 			s.turnReads.discardTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
 		} else {
 			readDelta = s.turnReads.consumeTurn(agent.ID, req.SessionID, p.DatasetID, qaTurnID)
+			if mentioned := extractPromptMentionedDocPaths(agent.Kind, stringField(fields, "question"), s.cachedProjectAliases(p)); len(mentioned) > 0 {
+				for _, mp := range mentioned {
+					if !slices.Contains(readDelta.ReadPaths, mp) {
+						readDelta.ReadPaths = append(readDelta.ReadPaths, mp)
+					}
+				}
+				if hookDebugLoggingEnabled() {
+					log.Printf("hook qa mention diagnostic: host=%s mention_count=%d total_reads=%d",
+						agent.Kind, len(mentioned), len(readDelta.ReadPaths))
+				}
+			}
 		}
 	}
 	task, key, purpose, deduplicated, err := s.enqueueCaptureWithReads(ctx, req, agent, p, fields, automatic, false, readDelta)

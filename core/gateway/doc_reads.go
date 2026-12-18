@@ -956,19 +956,32 @@ func compareEventTimeDesc(a, b string) int {
 }
 
 // resolveOpenableDocReadSession enforces a single shared session-attribution
-// contract between L1 (doc-reads) and L2 (doc-reads/sessions):
-//  1. If the message's own sessions row exists: skip if deleted or codex_title,
-//     otherwise attribute to s.session_id.
+// contract between L1 (doc-reads) and L2 (doc-reads/sessions) across all agents
+// (Codex, TraeX, Antigravity multi-level subagents, Claude Code, Pi):
+//  1. If the message's own sessions row exists: skip if deleted or codex_title.
+//     If its root_session_id points to a different openable (non-deleted,
+//     non-codex_title) root session row, collapse to that root session
+//     (viaParent=true); otherwise attribute to s.session_id (including orphan
+//     subagents whose parent/root is missing or deleted).
 //  2. Else if an archive_parent_id sessions row exists: skip if deleted or
-//     codex_title, otherwise attribute to its root_session_id (viaParent=true).
+//     codex_title, otherwise collapse to its openable root session (falling back
+//     to ps.session_id) with viaParent=true.
 //  3. Otherwise no openable sessions row exists -> skip.
 func resolveOpenableDocReadSession(
 	sExists int, sStatus, sAuxKind, sID string,
-	psExists int, psStatus, psAuxKind, psID, psRootID string,
+	rsExists int, rsStatus, rsAuxKind, rsID string,
+	psExists int, psStatus, psAuxKind, psID string,
+	prsExists int, prsStatus, prsAuxKind, prsID string,
 ) (targetSessionID string, viaParent bool, ok bool) {
+	isOpenable := func(exists int, status, auxKind, id string) bool {
+		return exists != 0 && id != "" && status != "deleted" && auxKind != "codex_title"
+	}
 	if sExists != 0 {
 		if sStatus == "deleted" || sAuxKind == "codex_title" {
 			return "", false, false
+		}
+		if rsID != "" && rsID != sID && isOpenable(rsExists, rsStatus, rsAuxKind, rsID) {
+			return rsID, true, true
 		}
 		return sID, false, true
 	}
@@ -976,7 +989,10 @@ func resolveOpenableDocReadSession(
 		if psStatus == "deleted" || psAuxKind == "codex_title" {
 			return "", false, false
 		}
-		return cmp.Or(psRootID, psID), true, true
+		if prsID != "" && isOpenable(prsExists, prsStatus, prsAuxKind, prsID) {
+			return prsID, true, true
+		}
+		return psID, true, true
 	}
 	return "", false, false
 }
@@ -1082,9 +1098,6 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		dailySets                [docReadsDailyBuckets]map[string]struct{}
 		sessions30d              map[string]struct{}
 		sessions90d              map[string]struct{}
-		rootDailySets            [docReadsDailyBuckets]map[string]struct{}
-		rootSessions30d          map[string]struct{}
-		rootSessions90d          map[string]struct{}
 		lastReadAt30d            string
 		lastReadAt90d            string
 	}
@@ -1117,8 +1130,6 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				subagentSessions: make(map[string]struct{}),
 				sessions30d:      make(map[string]struct{}),
 				sessions90d:      make(map[string]struct{}),
-				rootSessions30d:  make(map[string]struct{}),
-				rootSessions90d:  make(map[string]struct{}),
 			}
 			aggs[canonical] = agg
 			aggByLower[strings.ToLower(canonical)] = canonical
@@ -1148,11 +1159,13 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]'),
 			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS s_exists,
 			coalesce(s.status,''), coalesce(s.auxiliary_kind,''),
-			coalesce(nullif(s.root_session_id,''), m.session_id),
 			coalesce(s.is_top_level, 1),
+			CASE WHEN rs.session_id IS NOT NULL THEN 1 ELSE 0 END AS rs_exists,
+			coalesce(rs.status,''), coalesce(rs.auxiliary_kind,''), coalesce(rs.session_id,''),
 			CASE WHEN ps.session_id IS NOT NULL THEN 1 ELSE 0 END AS ps_exists,
-			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''),
-			coalesce(ps.session_id,''), coalesce(nullif(ps.root_session_id,''), coalesce(ps.session_id,'')),
+			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''), coalesce(ps.session_id,''),
+			CASE WHEN prs.session_id IS NOT NULL THEN 1 ELSE 0 END AS prs_exists,
+			coalesce(prs.status,''), coalesce(prs.auxiliary_kind,''), coalesce(prs.session_id,''),
 			CASE WHEN m.kind='capture_qa' THEN EXISTS(
 				SELECT 1 FROM messages m2
 				WHERE m2.dataset_id=m.dataset_id AND m2.session_id=m.session_id
@@ -1164,10 +1177,18 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 		LEFT JOIN sessions s
 		  ON s.dataset_id=m.dataset_id AND s.session_id=m.session_id
 		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id
+		LEFT JOIN sessions rs
+		  ON rs.dataset_id=m.dataset_id
+		 AND rs.session_id=coalesce(nullif(s.root_session_id,''),'')
+		 AND rs.agent_id=m.agent_id AND rs.user_id=m.user_id
 		LEFT JOIN sessions ps
 		  ON ps.dataset_id=m.dataset_id
 		 AND ps.session_id=coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')
 		 AND ps.agent_id=m.agent_id AND ps.user_id=m.user_id
+		LEFT JOIN sessions prs
+		  ON prs.dataset_id=m.dataset_id
+		 AND prs.session_id=coalesce(nullif(ps.root_session_id,''),'')
+		 AND prs.agent_id=m.agent_id AND prs.user_id=m.user_id
 		WHERE m.dataset_id=? AND m.archive_state='available'
 		  AND (json_array_length(m.meta_json,'$.read_paths')>0
 		    OR json_array_length(m.meta_json,'$.post_error_read_paths')>0
@@ -1179,29 +1200,29 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 
 		for rows.Next() {
 			var sessionID, agentID, userID, kind, eventAt, readJSON, postErrJSON, subJSON string
-			var sExists, isTopLevel, psExists, isLaterTurn int
-			var sStatus, sAuxKind, rootSessionID, psStatus, psAuxKind, psID, psRootID string
+			var sExists, isTopLevel, rsExists, psExists, prsExists, isLaterTurn int
+			var sStatus, sAuxKind, rsStatus, rsAuxKind, rsID, psStatus, psAuxKind, psID, prsStatus, prsAuxKind, prsID string
 			if err := rows.Scan(
 				&sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &postErrJSON, &subJSON,
-				&sExists, &sStatus, &sAuxKind, &rootSessionID, &isTopLevel,
-				&psExists, &psStatus, &psAuxKind, &psID, &psRootID, &isLaterTurn,
+				&sExists, &sStatus, &sAuxKind, &isTopLevel,
+				&rsExists, &rsStatus, &rsAuxKind, &rsID,
+				&psExists, &psStatus, &psAuxKind, &psID,
+				&prsExists, &prsStatus, &prsAuxKind, &prsID,
+				&isLaterTurn,
 			); err != nil {
 				return err
 			}
 			targetSessionID, viaParent, ok := resolveOpenableDocReadSession(
 				sExists, sStatus, sAuxKind, sessionID,
-				psExists, psStatus, psAuxKind, psID, psRootID,
+				rsExists, rsStatus, rsAuxKind, rsID,
+				psExists, psStatus, psAuxKind, psID,
+				prsExists, prsStatus, prsAuxKind, prsID,
 			)
 			if !ok {
 				continue
 			}
-			openableSessKey := targetSessionID + "\x00" + agentID + "\x00" + userID
-			effectiveRoot := rootSessionID
-			if viaParent {
-				effectiveRoot = targetSessionID
-			}
-			rootKey := effectiveRoot + "\x00" + agentID + "\x00" + userID
-			sessKey := targetSessionID + "\x00" + agentID + "\x00" + userID
+			rootKey := targetSessionID + "\x00" + agentID + "\x00" + userID
+			msgSessKey := sessionID + "\x00" + agentID + "\x00" + userID
 
 			daysAgo := -1
 			if evTime, ok := parseGatewayEventTime(eventAt); ok {
@@ -1215,21 +1236,15 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				if agg.dailySets[bucket] == nil {
 					agg.dailySets[bucket] = make(map[string]struct{})
 				}
-				agg.dailySets[bucket][openableSessKey] = struct{}{}
-				agg.sessions90d[openableSessKey] = struct{}{}
-				activeSessions90d[openableSessKey] = struct{}{}
-				if agg.rootDailySets[bucket] == nil {
-					agg.rootDailySets[bucket] = make(map[string]struct{})
-				}
-				agg.rootDailySets[bucket][rootKey] = struct{}{}
-				agg.rootSessions90d[rootKey] = struct{}{}
+				agg.dailySets[bucket][rootKey] = struct{}{}
+				agg.sessions90d[rootKey] = struct{}{}
+				activeSessions90d[rootKey] = struct{}{}
 				if eventTimeAfter(eventAt, agg.lastReadAt90d) {
 					agg.lastReadAt90d = eventAt
 				}
 				if daysAgo < 30 {
-					agg.sessions30d[openableSessKey] = struct{}{}
-					agg.rootSessions30d[rootKey] = struct{}{}
-					activeSessions30d[openableSessKey] = struct{}{}
+					agg.sessions30d[rootKey] = struct{}{}
+					activeSessions30d[rootKey] = struct{}{}
 					if eventTimeAfter(eventAt, agg.lastReadAt30d) {
 						agg.lastReadAt30d = eventAt
 					}
@@ -1261,9 +1276,9 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 				seenTurnPath[agg.path] = struct{}{}
 				agg.rootSessions[rootKey] = struct{}{}
 				if !viaParent && isTopLevel != 0 {
-					agg.topLevelSessions[sessKey] = struct{}{}
+					agg.topLevelSessions[msgSessKey] = struct{}{}
 				} else {
-					agg.subagentSessions[sessKey] = struct{}{}
+					agg.subagentSessions[msgSessKey] = struct{}{}
 				}
 				if kind == "capture_qa" && !viaParent {
 					_, isPostErr := postErrSet[strings.ToLower(agg.path)]
@@ -1285,7 +1300,7 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 					continue
 				}
 				agg.rootSessions[rootKey] = struct{}{}
-				agg.subagentSessions["sub:"+sessKey] = struct{}{}
+				agg.subagentSessions["sub:"+msgSessKey] = struct{}{}
 				if eventTimeAfter(eventAt, agg.lastReadAt) {
 					agg.lastReadAt = eventAt
 				}
@@ -1400,20 +1415,20 @@ func (s *Server) computeProjectDocReads(ctx context.Context, p domain.Project, l
 			for k := range agg.rootSessions {
 				da.rootSessions[k] = struct{}{}
 			}
-			for k := range agg.rootSessions30d {
+			for k := range agg.sessions30d {
 				da.sessions30d[k] = struct{}{}
 			}
-			for k := range agg.rootSessions90d {
+			for k := range agg.sessions90d {
 				da.sessions90d[k] = struct{}{}
 			}
 			for i := range docReadsDailyBuckets {
-				if len(agg.rootDailySets[i]) == 0 {
+				if len(agg.dailySets[i]) == 0 {
 					continue
 				}
 				if da.dailySets[i] == nil {
-					da.dailySets[i] = make(map[string]struct{}, len(agg.rootDailySets[i]))
+					da.dailySets[i] = make(map[string]struct{}, len(agg.dailySets[i]))
 				}
-				for k := range agg.rootDailySets[i] {
+				for k := range agg.dailySets[i] {
 					da.dailySets[i][k] = struct{}{}
 				}
 			}
@@ -1556,17 +1571,28 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 			coalesce(json_extract(m.meta_json,'$.subagent_read_paths'),'[]'),
 			CASE WHEN s.session_id IS NOT NULL THEN 1 ELSE 0 END AS s_exists,
 			coalesce(s.status,''), coalesce(s.auxiliary_kind,''),
+			CASE WHEN rs.session_id IS NOT NULL THEN 1 ELSE 0 END AS rs_exists,
+			coalesce(rs.status,''), coalesce(rs.auxiliary_kind,''), coalesce(rs.session_id,''),
 			CASE WHEN ps.session_id IS NOT NULL THEN 1 ELSE 0 END AS ps_exists,
-			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''),
-			coalesce(ps.session_id,''), coalesce(nullif(ps.root_session_id,''), coalesce(ps.session_id,''))
+			coalesce(ps.status,''), coalesce(ps.auxiliary_kind,''), coalesce(ps.session_id,''),
+			CASE WHEN prs.session_id IS NOT NULL THEN 1 ELSE 0 END AS prs_exists,
+			coalesce(prs.status,''), coalesce(prs.auxiliary_kind,''), coalesce(prs.session_id,'')
 		FROM messages m
 		LEFT JOIN sessions s
 		  ON s.dataset_id=m.dataset_id AND s.session_id=m.session_id
 		 AND s.agent_id=m.agent_id AND s.user_id=m.user_id
+		LEFT JOIN sessions rs
+		  ON rs.dataset_id=m.dataset_id
+		 AND rs.session_id=coalesce(nullif(s.root_session_id,''),'')
+		 AND rs.agent_id=m.agent_id AND rs.user_id=m.user_id
 		LEFT JOIN sessions ps
 		  ON ps.dataset_id=m.dataset_id
 		 AND ps.session_id=coalesce(json_extract(m.meta_json,'$.archive_parent_id'),'')
 		 AND ps.agent_id=m.agent_id AND ps.user_id=m.user_id
+		LEFT JOIN sessions prs
+		  ON prs.dataset_id=m.dataset_id
+		 AND prs.session_id=coalesce(nullif(ps.root_session_id,''),'')
+		 AND prs.agent_id=m.agent_id AND prs.user_id=m.user_id
 		WHERE m.dataset_id=? AND m.archive_state='available'
 		  AND (json_array_length(m.meta_json,'$.read_paths')>0
 		    OR json_array_length(m.meta_json,'$.subagent_read_paths')>0)
@@ -1579,17 +1605,22 @@ func (s *Server) projectDocReadSessions(w http.ResponseWriter, r *http.Request) 
 		for rows.Next() {
 			var rowID int64
 			var sessionID, agentID, userID, kind, eventAt, readJSON, subJSON string
-			var sExists, psExists int
-			var sStatus, sAuxKind, psStatus, psAuxKind, psID, psRootID string
+			var sExists, rsExists, psExists, prsExists int
+			var sStatus, sAuxKind, rsStatus, rsAuxKind, rsID, psStatus, psAuxKind, psID, prsStatus, prsAuxKind, prsID string
 			if err := rows.Scan(
 				&rowID, &sessionID, &agentID, &userID, &kind, &eventAt, &readJSON, &subJSON,
-				&sExists, &sStatus, &sAuxKind, &psExists, &psStatus, &psAuxKind, &psID, &psRootID,
+				&sExists, &sStatus, &sAuxKind,
+				&rsExists, &rsStatus, &rsAuxKind, &rsID,
+				&psExists, &psStatus, &psAuxKind, &psID,
+				&prsExists, &prsStatus, &prsAuxKind, &prsID,
 			); err != nil {
 				return err
 			}
 			targetSessionID, viaParent, ok := resolveOpenableDocReadSession(
 				sExists, sStatus, sAuxKind, sessionID,
-				psExists, psStatus, psAuxKind, psID, psRootID,
+				rsExists, rsStatus, rsAuxKind, rsID,
+				psExists, psStatus, psAuxKind, psID,
+				prsExists, prsStatus, prsAuxKind, prsID,
 			)
 			if !ok {
 				continue
